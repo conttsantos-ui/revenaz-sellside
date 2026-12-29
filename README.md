@@ -21,12 +21,18 @@ preto, e cada bloco diz de onde veio.
 | Ofertas | Emissões registradas e ranking de coordenadores | CVM |
 | Privadas | Cerca de 109 mil empresas fechadas: atividade, capital, filiais, sócios, lucro real, BNDES, CADE | Receita Federal, BNDES, CADE |
 | Compradores | Lista de potenciais compradores por mandato, com sugestões de abertas, fechadas, fundos e de quem já comprou no setor | todas |
+| Impacto | Simular a compra de uma empresa de porte médio por cada companhia listada: alavancagem depois da compra, lucro por ação, preço máximo que não dilui, gatilhos de assembleia e de CADE; e a faixa de preço pelos múltiplos das listadas do setor | CVM, CADE, Banco Central |
 | Macro | Juros, câmbio, crédito e investimento direto; inflação, PIB, atividade e desemprego | Banco Central, IBGE |
 | Copiloto | Perguntas em português respondidas com os dados do terminal | — |
 
 Cada companhia aberta tem uma ficha (demonstrações desde 2010, acionistas, administração, grupo,
 eventos, pares) e cada gestora tem a sua (fundos, operações no CADE, investidas conhecidas).
 Tudo exporta para Excel.
+
+Os números das companhias listadas passam por conferências automáticas antes de aparecer: escala e
+período de cada entrega, quantidade de ações entre duas fontes oficiais, lucro por ação contra o lucro
+do período, demonstrações em dia. O que a conferência corrige ou não consegue fechar fica marcado na
+ficha da companhia e reunido em "Fontes e método".
 
 ## Como rodar
 
@@ -66,7 +72,8 @@ fontes públicas ─► data/raw ─► data/warehouse (Parquet + DuckDB) ─►
 - `app/` — a página: módulos ES sem empacotador nem dependência externa. `js/store.js` lê os dados,
   `js/views/` tem uma visão por aba, `js/caps.js` cuida do que depende de onde a página está hospedada
   (listas salvas, exportação, copiloto) e degrada para o navegador quando não há.
-- `tests/` — pytest para as regras do pipeline e, via Node, para formatação, Excel e fatiamento.
+- `tests/` — pytest para as regras do pipeline e, via Node, para formatação, Excel, fatiamento e a
+  conta de impacto (`app/js/impacto.js`, funções puras conferidas contra a conta à mão).
 
 Variáveis de ambiente: `RVZ_RAW`, `RVZ_WAREHOUSE`, `RVZ_APP_DATA` e `RVZ_DB` mudam os caminhos;
 `RVZ_USER_AGENT` muda a identificação nas requisições; `RVZ_CADE_EDICAO` aponta a edição dos dados
@@ -96,8 +103,15 @@ Em rede restrita, o pipeline precisa alcançar só estes endereços: `dados.cvm.
 
 - **Valor e múltiplo de transações privadas.** Nem a CVM nem o CADE divulgam preço de operações em
   dados estruturados. Quando uma companhia aberta divulga, está no fato relevante, a um clique.
-- **Cotação em tempo real.** As cotações são o fechamento de fim de mês implícito nas carteiras que os
-  fundos entregam à CVM. As células amarelas aceitam a cotação do dia.
+- **Cotação em tempo real.** A cotação de base é o fechamento de fim de mês implícito nas carteiras que
+  os fundos entregam à CVM. Com o terminal aberto no claude.ai, as cotações do dia podem vir de uma
+  planilha do Google Sheets de quem usa (função GOOGLEFINANCE), com atraso de cerca de 15 minutos, e
+  as células amarelas aceitam cotação digitada. Tempo real de fato, livro de ofertas e histórico
+  diário pedem uma fonte licenciada.
+- **Parecer jurídico.** Os gatilhos da aba Impacto (assembleia e direito de retirada do art. 256 da Lei
+  das S.A., notificação ao CADE) são triagem pelos números informados. A lei compara o preço com o
+  patrimônio do alvo a preços de mercado e, no CADE, com o faturamento bruto do grupo econômico: o
+  laudo e o advogado decidem.
 - **Carteira de investidas dos FIPs.** Não é pública em dados estruturados. O vínculo aparece quando o
   fundo consta como sócio na Receita ou como acionista no formulário de referência.
 - **Demonstrações de empresas fechadas.** O que há delas é cadastro, regime de tributação e

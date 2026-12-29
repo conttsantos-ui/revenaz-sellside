@@ -2,6 +2,7 @@
 // Cada uma devolve pouco dado, em R$ milhões, com nomes de campo que se explicam sozinhos.
 import * as F from './fmt.js';
 import * as S from './store.js';
+import * as I from './impacto.js';
 
 const r1 = (v) => (F.ok(v) ? Math.round(v * 10) / 10 : null);
 const mi = (v) => (F.ok(v) ? r1(v / 1e3) : null);     // demonstrações: R$ mil para R$ milhões
@@ -300,6 +301,81 @@ export async function buildTools(ctx, trace) {
       return { total: rows.length, operacoes: rows.slice(0, clamp(a.limite, 1, 25, 12)).map((d) => compact({ data: d.dt, compradora: d.compr || null, grupo_comprador: d.grupo || null, alvo: d.alvo || null,
         demais_requerentes: d.compr ? d.ps.filter((x) => x.papel === 0).map((x) => x.nome).join('; ') || null : null, requerentes: d.compr ? null : d.partes, paises_de_origem: d.paises.length ? d.paises.join(', ') : null, setor: d.setor, operacao: d.tipo, rito: d.rito, decisao: d.decisao,
         resumo: d.resumo ? String(d.resumo).slice(0, 400) : null, processo: d.num, documento: S.https(d.url) })) };
+    },
+  });
+
+  tools.push({
+    name: 'simular_aquisicao',
+    description: 'Simula a compra de uma empresa (em geral fechada, de porte médio) por companhias listadas: preço pela fatia, peso no valor de mercado e no patrimônio da compradora, alavancagem depois da compra, variação do lucro por ação, múltiplo máximo que não dilui e gatilhos societários (assembleia e direito de retirada do art. 256 da Lei das S.A.; notificação ao CADE). Informe os números do alvo em R$ milhões e o preço (múltiplo de EBITDA ou valor da firma); escolha as compradoras por ticker ou nome, ou dê o setor. Os gatilhos são triagem pelos números, não parecer jurídico. A mesma conta, editável, está na aba Impacto.',
+    inputSchema: { type: 'object', properties: {
+      alvo_listado: { type: 'string', description: 'Opcional: ticker ou nome de uma companhia aberta para servir de alvo; os números dela preenchem o que não for informado' },
+      receita: { type: 'number', description: 'Receita líquida do alvo em doze meses, R$ milhões' },
+      ebitda: { type: 'number', description: 'EBITDA do alvo, R$ milhões' },
+      lucro_liquido: { type: 'number', description: 'Lucro líquido do alvo, R$ milhões' },
+      divida_liquida: { type: 'number', description: 'Dívida líquida do alvo, R$ milhões; negativa quando o caixa é maior' },
+      patrimonio_liquido: { type: 'number', description: 'Patrimônio líquido do alvo, R$ milhões' },
+      ev_ebitda: { type: 'number', description: 'Preço: valor da firma sobre EBITDA do alvo' },
+      valor_da_firma: { type: 'number', description: 'Preço, em vez do múltiplo: valor da firma de 100% do alvo, R$ milhões' },
+      fatia_pct: { type: 'number', description: 'Fatia do capital comprada, em %; padrão 100' },
+      pct_em_caixa: { type: 'number', description: 'Parte do preço paga com o caixa da compradora, em %; padrão 50' },
+      pct_em_acoes: { type: 'number', description: 'Parte do preço paga em ações da compradora, em %; padrão 0. O que sobra é dívida nova' },
+      spread_pp: { type: 'number', description: 'Spread da dívida nova sobre o CDI, em pontos percentuais; padrão 2' },
+      sinergias: { type: 'number', description: 'Sinergias anuais antes do imposto, R$ milhões; padrão 0' },
+      teto_dl_ebitda: { type: 'number', description: 'Teto de dívida líquida sobre EBITDA depois da compra; padrão 3' },
+      compradoras: { type: 'array', items: { type: 'string' }, description: 'Tickers ou nomes das compradoras, até 15' },
+      setor: { type: 'string', description: 'Sem lista de compradoras: setor na bolsa de onde tirar as maiores por valor de mercado' },
+      limite: { type: 'integer', description: 'De 1 a 20; padrão 10' },
+    } },
+    async execute(a) {
+      const idx = await S.companies();
+      const mil = (x) => { const n = num(x); return n == null ? null : n * 1e3; };                 // R$ milhões para R$ mil, a unidade das demonstrações
+      const frac = (x, d) => { const n = num(x); return n == null ? d : Math.min(1, Math.max(0, n / 100)); };
+      const listado = a.alvo_listado ? findCompany(idx, a.alvo_listado) : null;
+      if (a.alvo_listado && !listado) throw new Error(`Não há companhia aberta que combine com "${str(a.alvo_listado)}". Tente o ticker ou outro trecho do nome.`);
+      const geral = listado?.tpl === 'g';
+      const alvo = { rec: mil(a.receita) ?? listado?.rec ?? null, ebitda: mil(a.ebitda) ?? (geral ? listado.ebitda : null), ll: mil(a.lucro_liquido) ?? listado?.llc ?? null,
+        dl: mil(a.divida_liquida) ?? (geral ? listado.dl : null), pl: mil(a.patrimonio_liquido) ?? listado?.plc ?? null };
+      const mult = num(a.ev_ebitda);
+      const ev = mil(a.valor_da_firma) ?? (mult != null && alvo.ebitda > 0 ? mult * alvo.ebitda : null) ?? (mult == null ? listado?.v?.ev ?? null : null);
+      if (!(ev > 0)) throw new Error('Falta o preço: informe ev_ebitda (com o EBITDA do alvo) ou valor_da_firma, em R$ milhões.');
+      let cdi = null;
+      try { cdi = (await S.macro()).byId.get('cdi')?.ult || null; } catch { /* sem a base macro, a conta do lucro por ação fica em branco */ }
+      const taxa = cdi ? cdi[1] / 100 : null, spread = Math.max(0, num(a.spread_pp) ?? 2) / 100;
+      const fShares = frac(a.pct_em_acoes, 0), fCash = num(a.pct_em_caixa) != null ? frac(a.pct_em_caixa, 0.5) : Math.min(0.5, 1 - fShares);
+      const terms = { ev, stake: Math.max(0.01, frac(a.fatia_pct, 1)), fCash, fShares, debtCost: taxa != null ? taxa + spread : null, cashYield: taxa, tax: 0.34,
+        syn: Math.max(0, mil(a.sinergias) ?? 0), ceiling: Math.max(0, num(a.teto_dl_ebitda) ?? 3) };
+      const d = I.deal(alvo, terms);
+      if (!d) throw new Error('Com esses números o preço pela fatia não é positivo: o valor da firma é menor que a dívida líquida do alvo.');
+      let compradoras, setor = null;
+      if (Array.isArray(a.compradoras) && a.compradoras.length) compradoras = [...new Set(a.compradoras.slice(0, 15).map((t) => findCompany(idx, t)).filter(Boolean))];
+      else {
+        setor = a.setor ? sectorOf(idx, a.setor) : listado?.setor || null;
+        compradoras = idx.list.filter((e) => e.sit === 'A' && e.tks.length && e.v?.cap > 0 && (!setor || e.setor === setor)).sort((x, y) => y.v.cap - x.v.cap);
+      }
+      compradoras = compradoras.filter((e) => e.cd !== listado?.cd).slice(0, clamp(a.limite, 1, 20, 10));
+      if (!compradoras.length) throw new Error('Nenhuma compradora listada encontrada: informe tickers em compradoras ou um setor.');
+      const NOMES = { age: 'assembleia da compradora (preço a partir de 10% do patrimônio dela; Lei 6.404, art. 256, I)', recesso: 'preço acima de 1,5 vez as referências do alvo (assembleia e direito de retirada; Lei 6.404, art. 256, II e § 2º)',
+        cade: 'notificação ao CADE (pisos de faturamento de R$ 750 milhões e R$ 75 milhões; Lei 12.529, art. 88)' };
+      const CURTO = { age: 'assembleia da compradora (patrimônio líquido dela não é positivo)', recesso: 'preço acima das referências (faltam patrimônio e lucro do alvo)', cade: 'CADE (falta receita)' };
+      const linhas = compradoras.map((e) => {
+        const b = I.buyerOf(e), x = I.impact(b, alvo, terms), g = I.triggers(b, alvo, terms);
+        return compact({ nome: e.nome, ticker: S.mainTicker(e), setor: e.setor, valor_de_mercado: mi(b.cap), ev_ebitda_da_compradora: r1(x.multB), p_l_da_compradora: r1(e.v?.pl),
+          preco_sobre_valor_de_mercado_pct: pc(x.pCap), preco_sobre_patrimonio_pct: pc(x.pPl), dl_ebitda_hoje: r1(x.lev0), dl_ebitda_depois: r1(x.levPf), folga_ate_o_teto: mi(x.room),
+          cabe_em_caixa_e_divida_ate: mi(x.maxDebtPrice), variacao_do_lucro_por_acao_pct: x.eps != null ? Math.round(x.eps * 1e4) / 100 : null,
+          lucro_por_acao: x.eps == null && F.ok(b.ll) && b.ll <= 0 ? 'não se aplica: a compradora teve prejuízo em doze meses' : null,
+          ev_ebitda_maximo_sem_diluir: r1(x.multMax), preco_maximo_sem_diluir: mi(x.pMax), arbitragem_de_multiplo: mi(x.arb),
+          gatilhos: g.filter((t) => t.on).map((t) => NOMES[t.id]), sem_dado_para_avaliar: g.filter((t) => t.on == null).map((t) => CURTO[t.id]) });
+      });
+      trace(`simulação de aquisição${setor ? `, ${setor}` : ''}`);
+      return compact({ unidade: 'R$ milhões',
+        alvo: compact({ nome: listado?.nome, receita: mi(alvo.rec), ebitda: mi(alvo.ebitda), lucro_liquido: mi(alvo.ll), divida_liquida: mi(alvo.dl), patrimonio_liquido: mi(alvo.pl) }),
+        negocio: compact({ valor_da_firma: mi(d.ev), ev_ebitda: r1(d.mult), valor_do_capital_100: mi(d.eq100), fatia_pct: pc(d.stake), preco_pela_fatia: mi(d.price),
+          em_caixa: mi(d.cash), em_acoes: mi(d.shares), em_divida_nova: mi(d.debt), consolida: d.consol }),
+        premissas: compact({ cdi_pct: cdi ? cdi[1] : null, data_do_cdi: cdi ? cdi[0] : null, custo_da_divida_nova_pct: terms.debtCost != null ? Math.round(terms.debtCost * 1e4) / 100 : null,
+          caixa_rende: taxa != null ? '100% do CDI' : null, imposto_pct: 34, sinergias_por_ano: mi(terms.syn), teto_dl_ebitda: terms.ceiling }),
+        compradoras: linhas,
+        como_ler: 'DL/EBITDA depois: dívida líquida da compradora mais caixa usado, dívida nova e dívida do alvo, sobre o EBITDA somado, sem sinergias. Lucro por ação: lucro dos controladores mais a fatia do lucro do alvo e as sinergias, menos juros da dívida nova e rendimento perdido do caixa, depois do imposto; ações novas ao preço de mercado; sem alocação do preço nem ágio fiscal. Gatilhos: triagem pelos números, não parecer jurídico; a lei compara com o patrimônio do alvo a preços de mercado e, no CADE, com o faturamento bruto do grupo.',
+        onde: 'aba Impacto do terminal' });
     },
   });
 

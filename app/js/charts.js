@@ -228,7 +228,7 @@ export function hbars(o) {
  *          marker?:{value:number, label:string}, rowHeight?:number}} o
  */
 export function football(o) {
-  const fmt = o.fmt || F.axis, rh = o.rowHeight || 30;
+  const fmt = o.fmt || F.axis, rh = o.rowHeight || 30, ends = o.ends || ['mínimo', 'máximo'];   // `ends`: nomes das pontas da linha, quando não são mínimo e máximo
   const rows = o.rows.filter((r) => F.ok(r.min) && F.ok(r.max));
   const height = rows.length * rh + 30;
   return responsive(height, (w) => {
@@ -252,8 +252,8 @@ export function football(o) {
         s('line', { x1: x(r.med), x2: x(r.med), y1: cy - 9, y2: cy + 9, stroke: 'var(--ink)', 'stroke-width': 2 }));
       const hit = s('rect', { class: 'hit', x: ml, y: mt + rh * i, width: pw, height: rh });
       hit.addEventListener('pointermove', (ev) => tip(ev, r.label + (r.n ? ` (${r.n} companhias)` : ''), [
-        { name: 'máximo', value: fmt(r.max) }, { name: '3º quartil', value: fmt(r.q3) }, { name: 'mediana', value: fmt(r.med) },
-        { name: '1º quartil', value: fmt(r.q1) }, { name: 'mínimo', value: fmt(r.min) }]));
+        { name: ends[1], value: fmt(r.max) }, { name: '3º quartil', value: fmt(r.q3) }, { name: 'mediana', value: fmt(r.med) },
+        { name: '1º quartil', value: fmt(r.q1) }, { name: ends[0], value: fmt(r.min) }]));
       hit.addEventListener('pointerleave', untip);
       svg.append(hit);
     });
