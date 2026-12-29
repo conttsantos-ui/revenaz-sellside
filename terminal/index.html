@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>Mesa de situações especiais</title>
+<meta name="claude:search" content="Terminal de pesquisa para situações especiais em ações brasileiras: ofertas públicas de aquisição, fusões e aquisições, atos do CADE, reestruturações, insiders e recompras, montado com documentos públicos da CVM e do Diário Oficial. A pessoa digita um ticker ou o código de uma tela, filtra tabelas densas, abre a ficha de cada companhia e calcula o retorno de uma oferta. Tela única escura em verde-garrafa com texto marfim, no gênero terminal financeiro de mesa de operações.">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@400;500;600&display=swap">
+<link rel="stylesheet" href="css/terminal.css">
+</head>
+<body>
+<claude-header class="top">
+  <a class="brand" href="#home" title="Painel do dia">MESA<small>situações especiais</small></a>
+  <div class="cmd">
+    <input id="cmd" type="text" autocomplete="off" spellcheck="false" placeholder="Ticker, companhia ou tela (ex.: SANB11, Raízen, OPA)"
+           role="combobox" aria-label="Linha de comando" aria-expanded="false" aria-controls="cmd-list" aria-autocomplete="list">
+    <ul class="cmd-list" id="cmd-list" role="listbox" hidden></ul>
+  </div>
+  <span class="grow"></span>
+  <span class="asof" id="asof"></span>
+</claude-header>
+<nav class="fn" id="fn" aria-label="Telas"></nav>
+<main class="work" id="work">
+  <section class="view" id="view" tabindex="-1"><div class="boot">Carregando os dados públicos...</div></section>
+  <aside class="panel" id="panel" aria-label="Ficha" hidden></aside>
+</main>
+<footer class="status" id="status"></footer>
+<script type="module" src="js/app.js"></script>
+</body>
+</html>

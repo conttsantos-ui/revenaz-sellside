@@ -59,8 +59,17 @@ class MatchTest(unittest.TestCase):
         self.assertEqual(core("Companhia Siderúrgica Nacional"), ("siderurgica", "nacional"))
 
     def test_find(self):
-        m = Matcher(self.COS)
+        m = Matcher(self.COS, big={1})
         self.assertEqual(m.find("Petrobras Transporte S.A. - Transpetro")["cd"], 1)
+        self.assertIsNone(Matcher(self.COS).find("Petrobras Transporte S.A."))  # sem a lista de grandes, uma palavra não vale
+        self.assertIsNone(m.find("Vale Participações Ltda."))  # limitada de mesmo nome não é a companhia aberta
+        m2 = Matcher([{"cd": 5, "n": "Lojas Renner SA", "nc": "Renner", "t": ["LREN3"]},
+                      {"cd": 6, "n": "Parana Banco S.A.", "nc": "Parana"},
+                      {"cd": 7, "n": "Energisa SA", "t": ["ENGI11"]}], big={5, 6, 7})
+        self.assertIsNone(m2.find("Renner Herrmann S.A."))       # tintas, não a varejista
+        self.assertIsNone(m2.find("Paraná Xisto S.A."))
+        self.assertEqual(m2.find("Lojas Renner S.A.")["cd"], 5)
+        self.assertEqual(m2.find("Energisa Distribuição de Gás S.A.")["cd"], 7)
         self.assertEqual(m.find("Vale S.A.")["cd"], 2)
         self.assertIsNone(m.find("Vale Verde Empreendimentos Agrícolas Ltda."))  # palavra comum não basta
         self.assertEqual(m.find("Kepler Weber Industrial S.A.")["cd"], 3)

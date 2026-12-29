@@ -25,8 +25,19 @@ _GENERIC = {
     "telecom", "logistica", "saude", "educacao", "construtora", "agro", "agricola", "alimentos", "bioenergia", "petroleo",
     "mineracao", "siderurgica", "financeira", "seguros", "seguradora", "transportes", "imobiliaria", "tecnologia", "digital",
     "internacional", "america", "americas", "latina", "geral", "central", "real", "ouro", "verde", "terra", "mar", "sol",
+    "distribuicao", "distribuidora", "aluminio", "incorporacoes", "incorporadora", "engenharia", "saneamento", "medicamentos",
+    "farmaceutica", "cosmeticos", "hospitalar", "ambiental", "securitizadora", "renovaveis", "transmissao", "geracao",
+    "telecomunicacoes", "multimodal", "navegacao", "terrenos", "modas", "linha", "amarela", "estado", "desenvolvimento",
+}
+# nomes de uma palavra que também batizam empresas sem relação (lugares, sobrenomes, palavras comuns):
+# só valem quando o nome da parte é exatamente o da companhia
+_AMBIG = {
+    "araguaia", "parana", "bandeirante", "renner", "desktop", "estacio", "minerva", "schulz", "americanas", "equatorial",
+    "portobello", "movida", "parsan",
 }
 _SPLIT = re.compile(r"[^a-z0-9]+")
+# sufixo que indica outra pessoa jurídica (limitada ou estrangeira): não é a companhia aberta de mesmo nome
+_OUTRA_PJ = re.compile(r"\b(ltda|eireli|ag|gmbh|llc|inc|b\.?v|n\.?v|ltd|plc|s\.?p\.?a|sas|sarl|corp|corporation|limited|pjsc|pte|l\.?p)\.?\W*$")
 
 
 def core(name: str | None) -> tuple[str, ...]:
@@ -39,7 +50,9 @@ def core(name: str | None) -> tuple[str, ...]:
 
 
 class Matcher:
-    def __init__(self, companies: list[dict]):
+    def __init__(self, companies: list[dict], big: set[int] | None = None):
+        """`big`: companhias grandes, as únicas cujo nome de uma palavra só vale como prefixo
+        (Embraer, Energisa...). Em companhia pequena, uma palavra só costuma ser nome comum."""
         self.exact: dict[tuple[str, ...], list[dict]] = defaultdict(list)
         self.prefix: dict[tuple[str, ...], list[dict]] = defaultdict(list)
         for c in companies:
@@ -49,9 +62,10 @@ class Matcher:
                 if not k:
                     continue
                 self.exact[k].append(c)
-                if len(k) >= 2 and not all(t in _GENERIC for t in k):
+                if len(k) >= 2 and any(t not in _GENERIC and len(t) >= 5 for t in k):
                     self.prefix[k].append(c)
-                elif len(k) == 1 and len(k[0]) >= 7 and k[0] not in _GENERIC:
+                elif (len(k) == 1 and len(k[0]) >= 6 and k[0] not in _GENERIC and k[0] not in _AMBIG
+                      and big is not None and c["cd"] in big):
                     self.prefix[k].append(c)
 
     @staticmethod
@@ -64,6 +78,8 @@ class Matcher:
         if not k:
             return None
         if k in self.exact:
+            if len(k) == 1 and _OUTRA_PJ.search(norm(party)):
+                return None
             return self._best(self.exact[k])
         for n in range(min(len(k) - 1, 4), 0, -1):
             cands = self.prefix.get(k[:n])

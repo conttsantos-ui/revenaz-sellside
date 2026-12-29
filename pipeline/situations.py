@@ -103,7 +103,7 @@ def build(
                 add(cd, "TAG", o["ult"], 12, f"OPA por alienação de controle{extra}", decay=False)
         elif st == "POS":
             opa_cds.add(cd)
-            add(cd, "PUT", o["ult"], 20, "Leilão realizado: período de aquisições supervenientes (put de 3 meses)", decay=True)
+            add(cd, "PUT", o["ult"], 20, "Leilão realizado: quem não vendeu ainda pode vender ao ofertante por prazo curto (em regra, 30 dias)", decay=True)
         elif st == "DISC":
             add(cd, "PILL", o["ult"], 18, "Obrigação de OPA em discussão (dispensa, CVM ou arbitragem)")
         elif st == "CANC":

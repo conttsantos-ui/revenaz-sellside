@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import argparse
+import re
 import datetime as dt
 import json
 import time
@@ -20,15 +21,18 @@ from .match import Matcher
 from .sectors import cnae_label, cnae_macro
 
 
-def _cade(cos: list[dict], since: dt.date) -> tuple[list[dict], dict[int, list[dict]]]:
+def _cade(cos: list[dict], since: dt.date, big: set[int]) -> tuple[list[dict], dict[int, list[dict]]]:
     rows = cade.build(since)
-    m = Matcher([c for c in cos if c.get("r") == "A"])
+    m = Matcher([c for c in cos if c.get("r") == "A"], big)
     hits: dict[int, list[dict]] = defaultdict(list)
-    closed = {"APROVADO", "APROVADO_REST", "REPROVADO", "ARQUIVADO", "NAO_CONHECIDO"}
+    closed = {"APROVADO", "RESTRICOES", "REPROVADO", "ARQUIVADO", "NAO_CONHECIDO"}
     for r in rows:
-        cn = r.get("cnae")
+        cn = r.pop("cnae", None)
         if cn:
             r["sn"], r["sm"] = cnae_label(cn), cnae_macro(cn)
+        r.pop("ed", None)  # número do edital: a página não usa
+        if r.get("sec"):   # o texto do edital às vezes emenda a data do despacho no setor
+            r["sec"] = re.sub(r"\s*\.\s*Em \d.*$", "", r["sec"]).strip(" .,;") or None
         cds = []
         for p in r.get("p", []):
             c = m.find(p)
@@ -76,7 +80,8 @@ def main(argv: list[str] | None = None) -> None:
     if "cade" not in skip:
         since = dt.date.fromisoformat(a.cade_since) if a.cade_since else dt.date(hoje.year - 2, 1, 1)
         try:
-            cade_rows, cade_hits = _cade(cos, since)
+            big = {f["cd"] for f in fund if (f.get("ta") or 0) >= 3000}  # ativo total acima de R$ 3 bi
+            cade_rows, cade_hits = _cade(cos, since, big)
         except Exception as e:  # o portal do DOU fora do ar não derruba o resto
             log(f"CADE indisponível: {e}")
 

@@ -47,6 +47,10 @@ TIPOS = {
     "concorrente": r"concorrente",
 }
 _PUT = re.compile(r"superveniente|periodo d[ae] put|opcao de venda|acoes remanescentes|\bput\b")
+_PUT_FIM = re.compile(r"(resultado|encerramento|termino|fim) d[aoe]s? (opcao de venda|put|periodo|aquisicoes supervenientes)")
+# Janela em que quem não vendeu no leilão ainda pode vender ao ofertante.
+# Resolução CVM 215, art. 29: 30 dias (ofertas pedidas a partir de 1/10/2025); a regra anterior dava três meses.
+PUT_DIAS, PUT_DIAS_ANTIGO, RCVM215 = 30, 92, "2025-10-01"
 _CANCEL = re.compile(r"cancelamento d[oe] registro da opa|nao realizacao|revogacao d[ao] (opa|oferta)|desistencia d[ao] (opa|oferta)|indeferimento")
 _DISC = re.compile(r"dispensa|arbitra|decisao (d[ao] )?(cvm|colegiado)|recurso ao colegiado")
 _RESULT = re.compile(r"resultado d[oa] (leilao|opa|oferta)|leilao (realizado|concluido)|liquidacao (financeira )?d[oa] (leilao|oferta|opa)|encerramento d[ao] (opa|oferta)")
@@ -176,8 +180,14 @@ def build(events: list[dict], ecm_opas: list[dict] | None = None, read_docs: boo
             st = "EDIT" if editais else "ANUN"
             if any(_RESULT.search(norm(e.get("s", ""))) for e in after_ed):
                 st = "LEIL"
-            if any("superveniente" in e.get("f", []) or _PUT.search(norm(e.get("s", ""))) for e in after_ed) and (editais or st == "LEIL"):
+            put = [e for e in after_ed if "superveniente" in e.get("f", []) or _PUT.search(norm(e.get("s", "")))]
+            if put and (editais or st == "LEIL"):
                 st = "POS"
+                # a janela conta do último documento sobre ela (início, prorrogação, liquidação parcial); depois disso o caso está encerrado
+                prazo = PUT_DIAS if c["ini"] >= RCVM215 else PUT_DIAS_ANTIGO
+                c["pf"] = (dt.date.fromisoformat(put[-1]["d"]) + dt.timedelta(days=prazo)).isoformat()
+                if c["pf"] < hoje.isoformat() or any(_PUT_FIM.search(norm(e.get("s", ""))) for e in put):
+                    st = "ENC"
             if not editais and _DISC.search(subjects) and not re.search(r"protocolo|pedido de registro|lancamento|edital", subjects):
                 st = "DISC"
             canc = [e for e in g if "rescisao" in e.get("f", []) or _CANCEL.search(norm(e.get("s", "")))]

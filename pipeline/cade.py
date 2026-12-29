@@ -164,6 +164,9 @@ def split_parties(s: str) -> list[str]:
     com um substantivo de razão social (Comércio, Participações, Serviços...) ou
     sufixo societário — aí é continuação do mesmo nome."""
     s = clean(s).strip(" ;,")
+    s = re.sub(r"\s*Representantes?\s+lega(l|is)\s*:.*$", "", s, flags=re.I)  # advogados não são partes
+    s = re.sub(r"(S\.A\.?|S/A|Ltda\.?)e\s+", r"\1 e ", s)                      # "S.A.e Veste" (faltou o espaço)
+    s = re.sub(r"\s+e\s+[ao]s?\s+(?=[A-ZÁÉÍÓÚÂÊÔÃÕÇ])", " e ", s)               # "e a Maracanã" -> "e Maracanã"
     if not s:
         return []
     toks = _SPLIT.split(s)  # [parte, sep, parte, sep, ...]
