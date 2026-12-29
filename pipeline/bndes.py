@@ -144,7 +144,7 @@ def export(con: duckdb.DuckDBPyConnection) -> dict:
                min(o.dt) AS primeiro, max(o.dt) AS ultimo, bool_or(o.ativo) AS ativo, any_value(e.cd) AS cd
         FROM bndes_operacao o {cvm.format(key='o.raiz')}
         WHERE {EMPRESA}
-        GROUP BY o.raiz ORDER BY sum(o.valor) DESC
+        GROUP BY o.raiz ORDER BY sum(o.valor) DESC, o.raiz
     """)
     anual = table(con, f"""
         SELECT year(dt) AS ano, setor, count(*) AS contratos, sum(valor) AS valor
@@ -157,18 +157,18 @@ def export(con: duckdb.DuckDBPyConnection) -> dict:
                p.conselho_adm, p.conselho_fiscal,
                (SELECT min(ano) FROM bndespar_participacao h WHERE h.cnpj = p.cnpj) AS desde, e.cd
         FROM bndespar_participacao p JOIN u ON p.ano = u.ano {cvm.format(key="substr(p.cnpj, 1, 8)")}
-        ORDER BY p.total_pp DESC NULLS LAST
+        ORDER BY p.total_pp DESC NULLS LAST, p.cnpj, p.sigla
     """, decimals={"total_pp": 2, "on_pp": 2, "pn_pp": 2})
     par_fundos = table(con, """
         WITH u AS (SELECT max(ano) AS ano FROM bndespar_fundo)
         SELECT f.sigla, f.razao_social AS razao, f.cnpj, f.participacao_pp AS pp,
                (SELECT min(ano) FROM bndespar_fundo h WHERE h.cnpj = f.cnpj) AS desde
-        FROM bndespar_fundo f JOIN u ON f.ano = u.ano ORDER BY f.participacao_pp DESC NULLS LAST
+        FROM bndespar_fundo f JOIN u ON f.ano = u.ano ORDER BY f.participacao_pp DESC NULLS LAST, f.cnpj, f.sigla
     """, decimals={"pp": 2})
     par_desemb = table(con, f"""
         SELECT d.ano, d.razao_social AS razao, d.cnpj, d.aberta, d.tipo, d.valor, d.objetivo, d.descricao, d.setor, e.cd
         FROM bndespar_desembolso d {cvm.format(key="substr(d.cnpj, 1, 8)")}
-        ORDER BY d.ano DESC, d.valor DESC NULLS LAST
+        ORDER BY d.ano DESC, d.valor DESC NULLS LAST, d.cnpj, d.tipo, d.objetivo
     """)
     par_ano = con.execute("SELECT max(ano) FROM bndespar_participacao").fetchone()[0]
     size = dump("bndes.json", {"clientes": clientes, "anual": anual, "par": par, "par_fundos": par_fundos,

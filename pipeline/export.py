@@ -361,7 +361,7 @@ def export_packs(con) -> dict:
     total = sum(len(json.dumps(d, ensure_ascii=False, separators=(",", ":")).encode()) for d in details.values())
     n_packs = pack_count(total)
     packs: dict[int, dict] = defaultdict(dict)
-    for cd, d in details.items():
+    for cd, d in sorted(details.items()):      # ordem fixa dentro do pacote: mesma base, mesmo arquivo
         packs[cd % n_packs][str(cd)] = d
     folder = OUT / "empresa"
     if folder.exists():
@@ -564,8 +564,8 @@ def export_ofertas(con) -> dict:
         WHERE dt >= DATE '2019-01-01' AND lider IS NOT NULL AND valor IS NOT NULL AND classe <> 'Outros fundos'
           AND coalesce(status, '') NOT IN ('Registro Caducado', 'Oferta Revogada', 'Requerimento Expirado')
         GROUP BY 1, 2, 3
-        QUALIFY row_number() OVER (PARTITION BY year(dt), classe ORDER BY sum(valor) DESC) <= 25
-        ORDER BY 1 DESC, 2, 5 DESC
+        QUALIFY row_number() OVER (PARTITION BY year(dt), classe ORDER BY sum(valor) DESC, lider) <= 25
+        ORDER BY 1 DESC, 2, 5 DESC, 3
     """)
     # Cotas de fundos abertos (registro automático da ICVM 555) não são emissões de mercado de capitais e
     # trazem valores de preenchimento (R$ 99.999.999.999.999,99): ficam fora do volume e do ranking.
@@ -594,6 +594,9 @@ def run(con: duckdb.DuckDBPyConnection, only: list[str] | None = None) -> None:
     import importlib
 
     OUT.mkdir(parents=True, exist_ok=True)
+    # Uma linha de execução só: com várias, linhas empatadas numa ordenação (e escolhas como arg_max e any_value) mudam de
+    # uma rodada para outra, e a mesma base geraria arquivos diferentes. Assim, o que muda no arquivo mudou na base.
+    con.execute("SET threads = 1")
     only = [name for name in (only or []) if name in SECTIONS or name in OPTIONAL] or None
     counts: dict = {}
     if only and (OUT / "meta.json").exists():
