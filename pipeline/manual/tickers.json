@@ -1,0 +1,15 @@
+{
+  "_": "Códigos de negociação para companhias que preencheram o campo do FCA com outro dado (código CVM, zeros). Chave: código CVM. Quando há cotações da B3, um código que não negocia é descartado.",
+  "tickers": {
+    "22616": ["BPAC11", "BPAC3", "BPAC5"],
+    "4030": ["CSNA3"],
+    "25585": ["CMIN3"],
+    "22055": ["AMAR3"],
+    "13471": ["PLAS3"],
+    "13366": ["HAGA3", "HAGA4"],
+    "9083": ["NORD3"],
+    "13854": ["MAPT3", "MAPT4"],
+    "15458": ["EPAR3"],
+    "8192": ["LUXM4"]
+  }
+}

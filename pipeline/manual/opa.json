@@ -1,0 +1,74 @@
+{
+  "_": "Conferência manual de OPAs. 'merge' junta documentos arquivados pelo ofertante ao caso da companhia-alvo. 'cases' sobrepõe campos lidos automaticamente; a chave é 'codigoCVM:anoDeInicio'. 'src' é o documento conferido (protocolo.sequencia.versao no ENET).",
+  "merge": {
+    "80241": 20532,
+    "25402": 20877,
+    "23531": 26026
+  },
+  "cases": {
+    "20532:2026": {
+      "of": "Banco Santander, S.A. (Espanha)",
+      "im": "Banco Santander (Brasil) S.A.",
+      "tk": [
+        "SANB11",
+        "SANB3",
+        "SANB4"
+      ],
+      "tipo": [
+        "voluntaria",
+        "permuta"
+      ],
+      "dl": "2027-01-28",
+      "rel": "0,4246 BDR BSAN33 por unit SANB11 · 0,2124 por ação ON · 0,2122 por ação PN (relação de permuta vigente, sujeita a ajustes do edital)",
+      "ratio": {
+        "SANB11": 0.4246,
+        "SANB3": 0.2124,
+        "SANB4": 0.2122,
+        "em": "BSAN33"
+      },
+      "ver": 1,
+      "src": "1604561.1129267.1",
+      "nota": "Oferta voluntária de permuta: o controlador entrega BDRs próprios em troca de units e ações do Santander Brasil. Edital de 23/12/2026."
+    },
+    "20877:2026": {
+      "of": "HBR Realty Empreendimentos Imobiliários S.A. (HBRE3)",
+      "im": "Banco BTG Pactual S.A.",
+      "tk": [
+        "HBOR3"
+      ],
+      "tipo": [
+        "permuta",
+        "controle",
+        "cancel",
+        "unificada"
+      ],
+      "px": 2.52,
+      "pxs": "manual",
+      "rel": "0,81553398 ação HBRE3 por ação HBOR3 (preço de referência de R$ 2,52 por ação)",
+      "ratio": {
+        "HBOR3": 0.81553398,
+        "em": "HBRE3"
+      },
+      "ver": 1,
+      "src": "1574505.1099211.1",
+      "nota": "Termos do edital de 05/10/2026, que marcava o leilão para 28/10/2026. Os aditamentos de 24/11 e 01/12/2026 não foram lidos: confira a data e a relação de permuta vigentes no documento mais recente."
+    },
+    "26026:2026": {
+      "of": "Claro NXT Telecomunicações S.A. (controlada da Claro Telecom Participações)",
+      "tk": [
+        "DESK3"
+      ],
+      "tipo": [
+        "controle",
+        "unificada"
+      ],
+      "nota": "OPA unificada protocolada na CVM em 05/10/2026, depois da aquisição do controle pela Claro NXT. Sem edital publicado até a data da base: preço e data do leilão ainda não constam."
+    },
+    "14109:2026": {
+      "nota": "Randoncorp e Frasle Mobility (sua controlada) divulgaram a mesma oferta nas mesmas datas, e o edital foi arquivado pela Randoncorp. O texto do edital não foi lido: confira nele qual é a companhia-alvo e o preço."
+    },
+    "6211:2026": {
+      "nota": "Randoncorp e Frasle Mobility (sua controlada) divulgaram a mesma oferta nas mesmas datas, e o edital foi arquivado pela Randoncorp. O texto do edital não foi lido: confira nele qual é a companhia-alvo e o preço."
+    }
+  }
+}

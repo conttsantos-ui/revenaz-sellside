@@ -1,0 +1,9 @@
+# Cache bruto das fontes (CVM, DOU, PDFs) — regenerável com `python -m pipeline.build`
+.cache/
+__pycache__/
+*.pyc
+.pytest_cache/
+node_modules/
+.DS_Store
+# Capturas de tela dos testes de navegador
+tests/shots/
