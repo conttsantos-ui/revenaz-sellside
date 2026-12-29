@@ -1,5 +1,5 @@
 // Peças de interface: tabela, marcas, filtros e gráficos em SVG.
-import { DB, FAM_COLOR, FAMILY, FLAG, OPA_PILL, OPA_SHORT, add, brl, catFam, clear, co, date, go, h, marketCap, num, s, stalePx, thesisFam, thesisShort, watch } from "./core.js";
+import { DB, FAM_COLOR, FAMILY, FLAG, OPA_PILL, OPA_SHORT, SRC_SHORT, add, brl, catFam, clear, co, date, go, h, marketCap, num, s, signed, capWarn, thesisFam, thesisShort, watch } from "./core.js";
 
 // ---------------------------------------------------------------- marcas
 export const chip = (label, fam, title) => h(`span.chip.${fam}`, { title }, h("i"), label);
@@ -25,13 +25,15 @@ export const coCell = (cd, e) => {
   return h("span", { title: c?.s || "" }, c?.n || e?.n || `CVM ${cd}`);
 };
 export const tkCell = (cd) => h("span.tk", (co(cd)?.t || []).slice(0, 2).join(" ") || "–");
-/** Valor de mercado aproximado; com asterisco e apagado quando o preço conhecido é antigo. */
+/** Valor de mercado aproximado; com asterisco e apagado quando o preço é antigo ou o número de ações mudou há pouco. */
 export function mcCell(cd) {
   const mc = marketCap(cd);
   if (!mc) return "–";
-  const old = stalePx(mc);
-  return h(old ? "span.faint" : "span", { title: `Preço de ${date(mc.d)}${old ? ": valor defasado" : ""}` }, brl(mc.v), old ? "*" : "");
+  const warn = capWarn(mc);
+  return h(warn ? "span.faint" : "span", { title: `Calculado com o ${SRC_SHORT[mc.src] || "preço"} de ${date(mc.d)}${warn ? ". Atenção: " + warn : ""}` }, brl(mc.v), warn ? "*" : "");
 }
+/** Variação percentual com sinal; a cor repete o que o sinal já diz. */
+export const chg = (v, d = 1) => (v == null || !isFinite(v) ? "–" : h(v > 0 ? "span.up" : v < 0 ? "span.down" : "span", signed(v, d)));
 /** Item de lista que abre algo: clicável e alcançável pelo teclado. */
 export const item = (open, ...kids) => h("li", open ? { tabIndex: 0, onclick: open, onkeydown: (e) => { if (e.key === "Enter") open(); } } : {}, ...kids);
 
@@ -228,6 +230,80 @@ export function columns({ cats, series, fmt = (v) => num(v), height = 170, diver
   }
   return fig;
 }
+// eixo que começa perto do menor valor, em passos redondos
+function niceRange(min, max) {
+  if (!(max > min)) { min = min * 0.9; max = max * 1.1 || 1; }
+  const raw = (max - min) / 3, p = 10 ** Math.floor(Math.log10(raw)), f = raw / p;
+  const step = (f <= 1 ? 1 : f <= 2 ? 2 : f <= 2.5 ? 2.5 : f <= 5 ? 5 : 10) * p;
+  const lo = Math.max(0, Math.floor(min / step) * step), hi = Math.ceil(max / step) * step;
+  const ticks = [];
+  for (let t = lo; t <= hi + step / 1e6; t += step) ticks.push(+t.toFixed(10));
+  return [lo, hi, ticks];
+}
+
+/**
+ * Linha de uma série só. cats: rótulos do eixo; values: números ou null (a linha quebra onde falta dado).
+ * fmt formata o eixo; fmtTip, a dica e a tabela.
+ */
+export function line({ cats, values, fmt = (v) => num(v, 2), fmtTip = fmt, height = 170, label, name = "Valor" }) {
+  const H = height, L = 46, R = 14, T = 14, B = 20, n = cats.length;
+  const live = values.filter((v) => v != null);
+  const [lo, hi, ticks] = niceRange(Math.min(...live), Math.max(...live));
+  const lastIdx = values.reduce((a, v, i) => (v != null ? i : a), -1);
+  const svg = s("svg", { role: "img", "aria-label": label });
+  function draw(W) {
+    svg.replaceChildren();
+    svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+    const pw = W - L - R, x = (i) => L + (n > 1 ? (pw * i) / (n - 1) : pw / 2), y = (v) => T + (H - T - B) * (1 - (v - lo) / (hi - lo));
+    for (const t of ticks) {
+      svg.append(s("line", { class: t === 0 ? "axis-l" : "grid-l", x1: L, x2: W - R, y1: y(t), y2: y(t) }));
+      svg.append(s("text", { x: L - 6, y: y(t) + 4, "text-anchor": "end" }, fmt(t)));
+    }
+    // rótulos do fim para o começo: o último mês sempre aparece
+    const step = Math.ceil(n / Math.max(1, Math.floor(pw / 52)));
+    for (let i = n - 1; i >= 0; i -= step) svg.append(s("text", { x: x(i), y: H - 5, "text-anchor": i === n - 1 ? "end" : i === 0 ? "start" : "middle" }, cats[i]));
+    let d = "", pen = false;
+    values.forEach((v, i) => {
+      if (v == null) { pen = false; return; }
+      d += `${pen ? "L" : "M"}${x(i).toFixed(1)},${y(v).toFixed(1)}`;
+      pen = true;
+    });
+    svg.append(s("path", { class: "ln", d }));
+    values.forEach((v, i) => {  // ponto sem vizinho não forma linha: ganha marcador, como o último
+      if (v != null && (i === lastIdx || (values[i - 1] == null && values[i + 1] == null))) svg.append(s("circle", { class: "pt", cx: x(i), cy: y(v), r: 4 }));
+    });
+    if (lastIdx >= 0) {
+      const ly = y(values[lastIdx]);
+      svg.append(s("text", { class: "val", x: x(lastIdx) - (lastIdx === n - 1 ? 8 : 0), y: ly - 9 < T ? ly + 17 : ly - 9, "text-anchor": lastIdx === n - 1 ? "end" : "middle" }, fmt(values[lastIdx])));
+    }
+    const cross = s("line", { class: "cross", y1: T, y2: H - B, visibility: "hidden" }), dot = s("circle", { class: "pt", r: 4, visibility: "hidden" });
+    svg.append(cross, dot);
+    const band = n > 1 ? pw / (n - 1) : pw;
+    const hide = () => { cross.setAttribute("visibility", "hidden"); dot.setAttribute("visibility", "hidden"); untip(); };
+    cats.forEach((c, i) => {
+      const show = (e) => {
+        const v = values[i];
+        cross.setAttribute("x1", x(i)); cross.setAttribute("x2", x(i)); cross.setAttribute("visibility", "visible");
+        if (v != null) { dot.setAttribute("cx", x(i)); dot.setAttribute("cy", y(v)); }
+        dot.setAttribute("visibility", v != null ? "visible" : "hidden");
+        tip(e, c, [[name, v == null ? "sem dado" : fmtTip(v), v == null ? null : "var(--f-mna)"]]);
+      };
+      svg.append(s("rect", { class: "hit bare", x: x(i) - band / 2, y: T, width: band, height: H - T - B, onpointermove: show, onpointerleave: hide }));
+    });
+  }
+  draw(640);
+  const tv = () => h("div.tbl-wrap", h("table.tbl", h("thead", h("tr", h("th", "Período"), h("th.num", name))), h("tbody", cats.map((c, i) => h("tr", h("td", c), h("td.num", values[i] == null ? "–" : fmtTip(values[i])))))));
+  const fig = figure(svg, null, tv);
+  if (typeof ResizeObserver === "function") {
+    let last = 640;
+    new ResizeObserver((entries) => {
+      const w = Math.round(entries[0].contentRect.width);
+      if (w > 120 && w !== last) draw((last = w));
+    }).observe(fig);
+  }
+  return fig;
+}
+
 // barra com ponta arredondada só do lado do dado
 function bar(x, y, w, hgt, up) {
   const r = Math.min(4, w / 2, Math.abs(hgt));

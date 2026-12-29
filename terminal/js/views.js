@@ -2,9 +2,9 @@
 import {
   DB, S, h, clear, num, pct, mult, money, brl, price, date, dateLong, month, today, addDays, ago, inDays, norm,
   FAMILY, FAM_COLOR, FAM_ORDER, thesisFam, catFam, catLabel, OPA_TIPO, OPA_OPEN, OPA_ORDER, CADE_PILL, SIT_EMISSOR,
-  co, coName, marketCap, metrics, docUrl, extLink, needYears,
+  co, coName, marketCap, metrics, refPrice, priceInfo, tickerClass, signed, SRC_SHORT, docUrl, extLink, needYears,
 } from "./core.js";
-import { thesisChip, catChip, flagTags, opaPill, pill, imp, meter, star, tkCell, mcCell, item, seg, search, select, viewHead, table, columns, hbars, eventLine } from "./widgets.js";
+import { thesisChip, catChip, flagTags, opaPill, pill, imp, meter, star, tkCell, mcCell, chg, item, seg, search, select, viewHead, table, columns, hbars, eventLine } from "./widgets.js";
 import { openPanel, filters, PERIODS } from "./shell.js";
 import { openCompany, opaPanel, cadePanel, opaTerms } from "./company.js";
 
@@ -72,13 +72,23 @@ export function home(root) {
     h("h3", "Maiores vendas líquidas"), hbars(ranked.filter((x) => x[1] < 0).slice(-5).reverse().map(bar)),
   ];
 
+  // preço: quem mais andou entre os dois últimos fechamentos de mês (só papéis que vários fundos carregam)
+  const pm = mf.px_months || [];
+  const moved = DB.companies.filter((c) => c.t).map((c) => ({ c, p: priceInfo(c.cd) })).filter((x) => x.p && x.p.src !== "insiders" && x.p.m1 != null && (x.p.src === "B3" || x.p.n >= 5));
+  moved.sort((a, b) => b.p.m1 - a.p.m1);
+  const mv = (x) => ({ label: x.c.n, title: `${x.c.n} (${x.p.t}): ${price(x.p.p)} em ${date(x.p.d)}`, value: x.p.m1, text: signed(x.p.m1), color: x.p.m1 > 0 ? "var(--f-mna)" : "var(--f-deal)", onClick: () => openCompany(x.c.cd) });
+  const ups = moved.filter((x) => x.p.m1 > 0).slice(0, 6), downs = moved.filter((x) => x.p.m1 < 0).slice(-6).reverse();
+  const quando = mf.asof.quotes ? `em um mês, até ${date(mf.asof.quotes)}` : pm.length > 1 ? `em ${month(pm[pm.length - 1])}` : "";
+
   root.append(h("div.grid",
     blk(".w8", "Onde há mais sinais agora", ["sit", "Todas as situações"], sitTbl),
     blk(".w4", "Ofertas públicas em aberto", ["opa", "Todas as ofertas"], opaList),
     blk(".w6", "Alta relevância nos últimos 7 dias", ["evt", "Todos os documentos"], hotList),
     blk(".w6", "CADE com companhia aberta", ["cade", "Todos os atos"], cadeList),
     blk(".w8", "Documentos por semana, por família", null, chart),
-    blk(".w4", `Insiders em ${month(m)}`, ["ins", "Ver o mercado"], insBody)));
+    blk(".w4", `Insiders em ${month(m)}`, ["ins", "Ver o mercado"], insBody),
+    ups.length ? blk(".w6", `Maiores altas ${quando}`, ["scr", "Triagem"], hbars(ups.map(mv))) : null,
+    downs.length ? blk(".w6", `Maiores quedas ${quando}`, ["scr", "Triagem"], hbars(downs.map(mv))) : null));
 }
 
 // ---------------------------------------------------------------- situações
@@ -100,12 +110,13 @@ export function sit(root) {
     { k: "t", label: "Ticker", cell: (x) => tkCell(x.cd) },
     { k: "tg", label: "Teses", cell: (x) => chipsShort(x.tg, thesisChip, 4) },
     { k: "ult", label: "Último sinal", cell: (x) => h("span.mono.dim", date(x.ult)), val: (x) => x.ult },
-    { k: "mc", label: "Valor de mercado", num: true, title: "Aproximado: ações emitidas vezes o último preço conhecido. Com asterisco, o preço tem mais de 4 meses", cell: (x) => mcCell(x.cd), val: (x) => marketCap(x.cd)?.v },
+    { k: "m1", label: "Em 1 mês", num: true, title: "Variação do preço da ação em um mês, sem ajuste por proventos", cell: (x) => chg(priceInfo(x.cd)?.m1), val: (x) => priceInfo(x.cd)?.m1 },
+    { k: "mc", label: "Valor de mercado", num: true, title: "Aproximado: ações emitidas vezes o último preço conhecido. Com asterisco, o preço tem mais de 4 meses ou houve grupamento, desdobramento ou bonificação recente", cell: (x) => mcCell(x.cd), val: (x) => marketCap(x.cd)?.v },
     { k: "w", label: "", cell: (x) => star(x.cd) },
   ], { rows: rows(), onRow: (x) => openCompany(x.cd), selected: (x) => S.sel?.t === "co" && S.sel.id === x.cd, label: "Situações especiais" });
   const apply = () => { const r = rows(); tbl.update(r); count.textContent = `${num(r.length)} companhias`; };
   root.append(
-    viewHead("Situações especiais", "Companhias ordenadas pela intensidade dos sinais recentes em documentos públicos. O número aponta onde olhar primeiro; não é recomendação. Valor de mercado com asterisco usa preço com mais de 4 meses."),
+    viewHead("Situações especiais", "Companhias ordenadas pela intensidade dos sinais recentes em documentos públicos. O número aponta onde olhar primeiro; não é recomendação. Valor de mercado com asterisco pede conferência: o preço é antigo ou o número de ações mudou há pouco."),
     h("div.filters",
       seg([["", "Todas"], ...FAM_ORDER.map((k) => [k, FAMILY[k]])], f.fam, (v) => { f.fam = v; apply(); }, "Família de tese"),
       search("sit-q", f.q, (v) => { f.q = v; apply(); }),
@@ -125,11 +136,18 @@ export function opa(root) {
       && (!q || norm(`${coName(o.cd)} ${(o.tk || co(o.cd)?.t || []).join(" ")} ${o.of || ""}`).includes(q))).sort(opaSort);
   };
   const SRC = { cvm: "CVM", edital: "edital", manual: "conferido" };
+  // preço de mercado do papel visado; negócio de insider no dia da venda do controle não conta
+  const mkt = (o) => {
+    if (!co(o.cd) || !OPA_OPEN.has(o.st)) return null;
+    const r = refPrice(o.cd, o.tk?.length ? tickerClass(o.tk[0]) : undefined);
+    return r && !(o.ctl && r.src === "insiders" && r.d === o.ctl.d) ? r : null;
+  };
   const tbl = table([
     { k: "st", label: "Situação", cell: (o) => opaPill(o.st), val: (o) => OPA_ORDER.indexOf(o.st) },
     { k: "n", label: "Companhia", cls: "name", cell: (o) => coName(o.cd), val: (o) => norm(coName(o.cd)) },
     { k: "t", label: "Ticker", cell: (o) => h("span.tk", (o.tk || co(o.cd)?.t || []).slice(0, 2).join(" ") || "–") },
     { k: "px", label: "Preço ou troca", cls: "terms", cell: (o) => [opaTerms(o, true), o.pxs ? [" ", h("span.tag", { title: "De onde veio o preço" }, SRC[o.pxs])] : null], val: (o) => o.px },
+    { k: "ref", label: "Preço de mercado", num: true, title: "Último preço conhecido do papel visado, com a data", cell: (o) => { const r = mkt(o); return r ? [price(r.p), " ", h("span.dim", { title: SRC_SHORT[r.src] }, date(r.d).slice(0, 5))] : "–"; }, val: (o) => mkt(o)?.p },
     { k: "dl", label: "Leilão", cell: (o) => (o.dl ? [h("span.mono", date(o.dl)), " ", h("span.dim", inDays(o.dl))] : "–"), val: (o) => o.dl },
     { k: "of", label: "Quem oferta", cls: "name", cell: (o) => o.of || h("span.faint", "não identificado") },
     { k: "tipo", label: "Tipo", cell: (o) => h("span.chips", (o.tipo || []).slice(0, 2).map((t) => h("span.tag", OPA_TIPO[t]))) },

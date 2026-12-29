@@ -234,6 +234,11 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: var(--fs); }
 .fig .axis-l { stroke: color-mix(in srgb, var(--ink-3) 70%, var(--panel)); stroke-width: 1; }
 .fig .hit { fill: transparent; }
 .fig .hit:hover, .fig .hit:focus { fill: color-mix(in srgb, var(--ink) 7%, transparent); outline: none; }
+.fig .hit.bare:hover { fill: transparent; }
+.fig .ln { fill: none; stroke: var(--f-mna); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.fig .pt { fill: var(--f-mna); stroke: var(--panel); stroke-width: 2; }
+.fig .cross { stroke: var(--ink-3); stroke-width: 1; }
+.fig text.val { fill: var(--ink); font-weight: 500; }
 .fig-tools { display: flex; align-items: center; gap: 10px; }
 .fig-tools .legend { margin: 0; flex: 1 1 auto; }
 .tip {

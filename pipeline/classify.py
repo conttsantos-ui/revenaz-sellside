@@ -151,6 +151,18 @@ P_SPLIT = _rx(
     r"grupamento|desdobramento|\binplit\b|stock split|frac(ao|oes) de acoes|leilao de frac|reenquadramento|bonificacao"
     r"|cotacao (das acoes )?(abaixo|inferior)|cotacao minima|penny stocks?"
 )
+# eventos que mudam o preço por ação sem mudar o valor da companhia; "desdobramento da ação de indenização" não é um deles
+P_SHARE_BASE = _rx(r"grupamento|desdobramento (da totalidade )?(de|das|dos) (acoes|units|certificados)|\binplit\b|stock split|bonificac")
+
+
+def changes_share_base(assunto: str) -> bool:
+    """Grupamento, desdobramento ou bonificação em ações: quebra a comparação de preços de antes e depois."""
+    a = norm(assunto)
+    if not P_SHARE_BASE.search(a):
+        return False
+    return not ("sem bonificac" in a and not re.search(r"grupamento|desdobramento", a))
+
+
 P_BUYBACK = _rx(
     r"recompra de acoes|(programa|plano) de recompra|recompra\b.{0,20}(acoes|units|proprias)|aquisicao de acoes de (sua )?propria emissao"
     r"|acoes de propria emissao|acoes de emissao (da )?propria|cancelamento de acoes|acoes (mantidas )?em tesouraria|programa de aquisicao de acoes|treasury shares"

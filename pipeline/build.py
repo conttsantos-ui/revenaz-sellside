@@ -2,6 +2,7 @@
 
     python -m pipeline.build                 # tudo
     python -m pipeline.build --skip cade     # sem o crawler do Diário Oficial
+    python -m pipeline.build --skip prices   # sem pedir cotações à B3 (lê o que já estiver em .cache/b3)
     python -m pipeline.build --no-docs       # sem baixar editais de OPA
     python -m pipeline.build --cade-since 2025-01-01
 """
@@ -14,8 +15,8 @@ import json
 import time
 from collections import Counter, defaultdict
 
-from . import buybacks, cade, companies, ecm, events, fundamentals, insiders, macro, opa, ownership, prices, situations
-from .classify import CATS, FLAGS, SPECIAL
+from . import buybacks, cade, companies, ecm, events, fundamentals, fundpx, insiders, macro, opa, ownership, prices, situations
+from .classify import CATS, FLAGS, SPECIAL, changes_share_base
 from .common import OUT, digits, log, today, write_json
 from .match import Matcher
 from .sectors import cnae_label, cnae_macro
@@ -51,7 +52,7 @@ def _cade(cos: list[dict], since: dt.date, big: set[int]) -> tuple[list[dict], d
 
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--skip", default="", help="etapas a pular, separadas por vírgula: cade, prices, macro")
+    ap.add_argument("--skip", default="", help="etapas a pular, separadas por vírgula: cade, prices (download da B3), fundpx (carteiras de fundos), macro")
     ap.add_argument("--no-docs", action="store_true", help="não baixar editais de OPA")
     ap.add_argument("--cade-since", default=None, help="data inicial do CADE (AAAA-MM-DD)")
     ap.add_argument("--years", type=int, default=3, help="anos de eventos societários")
@@ -92,19 +93,68 @@ def main(argv: list[str] | None = None) -> None:
         except Exception as e:
             log(f"macro indisponível: {e}")
 
+    # ---- preços: cotação da B3 quando há arquivo; senão fechamento de fim de mês pelas carteiras de fundos
+    ofertados = {o["ratio"]["em"] for o in opas if (o.get("ratio") or {}).get("em")}
     quotes = None
-    if "prices" not in skip:
-        try:
-            quotes = prices.build({t for c in cos for t in c.get("t", [])})
-        except Exception as e:
-            log(f"cotações indisponíveis: {e}")
+    try:
+        quotes = prices.build({t for c in cos for t in c.get("t", [])} | ofertados, download="prices" not in skip)
+    except Exception as e:
+        log(f"cotações indisponíveis: {e}")
     if quotes:  # um ticker manual que não negocia é descartado
         traded = {q["t"] for q in quotes["quotes"]}
         for c in cos:
             if c.get("t"):
                 c["t"] = [t for t in c["t"] if t in traded] or c["t"]
 
-    sit = situations.build(cos, recent, opas, ins, bb, fund, own["holders"], cade_hits, ofertas["offers"])
+    fpx = None
+    if "fundpx" not in skip:
+        try:
+            fpx = fundpx.build(holidays=set(mac.get("feriados") or []))
+        except Exception as e:
+            log(f"carteiras de fundos indisponíveis: {e}")
+    # último documento de grupamento, desdobramento ou bonificação de cada companhia: quebra a comparação de preços
+    splits: dict[int, str] = {}
+    for evs in ev_by_year.values():
+        for e in evs:
+            if "SPLIT" in e["c"] and e["d"] > splits.get(e["cd"], "") and changes_share_base(e.get("s") or ""):
+                splits[e["cd"]] = e["d"]
+    px_rows = fundpx.merge(cos, fpx, ins["lastpx"], splits)
+    log(f"preços de referência: {len(px_rows)} classes de {len({r['cd'] for r in px_rows})} companhias; "
+        f"{sum(1 for r in px_rows if r['s'] == 'F')} de carteiras de fundos, {sum(1 for r in px_rows if r['s'] == 'I')} de insiders")
+
+    # preço do papel entregue nas ofertas de permuta
+    by_q = {q["t"]: q for q in (quotes or {}).get("quotes", [])}
+    for o in opas:
+        em = (o.get("ratio") or {}).get("em")
+        if not em:
+            continue
+        if em in by_q:
+            o["emp"] = {"p": by_q[em]["p"], "d": by_q[em]["d"], "s": "B3"}
+        elif fpx and em in fpx["px"]:
+            h = fpx["px"][em]["h"]
+            i = max(k for k, v in enumerate(h) if v is not None)
+            if len(h) - 1 - i < fundpx.FRESH:
+                o["emp"] = {"p": h[i], "d": fpx["dates"][i], "s": "F"}
+
+    # ---- número de ações sem conferência no FRE: o ITR e a DFP às vezes informam em milhares.
+    # O preço denuncia: valor de mercado abaixo de 2% do patrimônio que, multiplicado por mil, fica plausível.
+    last_px: dict[int, dict] = {}
+    for r in px_rows:
+        if r["cd"] not in last_px or r["d"] > last_px[r["cd"]]["d"]:
+            last_px[r["cd"]] = r
+    fixed = []
+    for f in fund:
+        p, sh, pl = last_px.get(f["cd"]), (f.get("on") or 0) + (f.get("pn") or 0), f.get("pl") or 0
+        if f["cd"] in own["shares"] or not p or not sh or pl < 20:
+            continue
+        ratio = sh * p["p"] / 1e6 / pl
+        if ratio < 0.02 and 0.02 <= ratio * 1000 <= 50:
+            f.update(on=(f.get("on") or 0) * 1000, pn=(f.get("pn") or 0) * 1000, tes=(f.get("tes") or 0) * 1000)
+            fixed.append(f["cd"])
+    if fixed:
+        log(f"número de ações: {len(fixed)} companhias sem FRE corrigidas de milhares para unidades {fixed}")
+
+    sit = situations.build(cos, recent, opas, ins, bb, fund, own["holders"], cade_hits, ofertas["offers"], prices=px_rows)
 
     # ---- gravação
     sizes = {}
@@ -127,7 +177,7 @@ def main(argv: list[str] | None = None) -> None:
     put("ownership.json", own["holders"])
     put("offerings.json", ofertas["offers"])
     put("cade.json", cade_rows)
-    put("lastpx.json", ins["lastpx"])
+    put("lastpx.json", px_rows)
     if quotes:
         put("quotes.json", quotes["quotes"])
 
@@ -142,6 +192,7 @@ def main(argv: list[str] | None = None) -> None:
             "ownership": own.get("year"),
             "cade": max((r.get("d") or "" for r in cade_rows), default=None) or None,
             "quotes": quotes["asof"] if quotes else None,
+            "px": fpx["dates"][-1] if fpx else None,
             "ptax": (mac.get("cambio", {}).get("USD") or {}).get("d"),
         },
         "counts": {
@@ -169,6 +220,7 @@ def main(argv: list[str] | None = None) -> None:
         "cade_types": cade.TYPE_LABEL,
         "groups": insiders.GROUP_LABEL,
         "macro": mac,
+        "px_months": fpx["months"] if fpx else [],
         "files": sizes,
         "ev_stats": dict(Counter(e["c"][0] for e in ev_by_year.get(hoje.year, []))),
     }

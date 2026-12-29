@@ -9,6 +9,7 @@ from __future__ import annotations
 import datetime as dt
 import math
 import re
+import statistics
 from collections import defaultdict
 
 from .common import log, norm, today
@@ -36,7 +37,10 @@ THESES = {
     "SPLIT": "Grupamento / cotação mínima",
     "CADE": "Ato de concentração no CADE",
     "LEVER": "Alavancagem elevada",
+    "PX_UP": "Alta forte no mês",
+    "PX_DOWN": "Queda forte no mês",
 }
+MESES = ["janeiro", "fevereiro", "março", "abril", "maio", "junho", "julho", "agosto", "setembro", "outubro", "novembro", "dezembro"]
 HALF_LIFE = 45.0  # dias: um evento perde metade do peso a cada 45 dias
 _CTRL_CHANGE = re.compile(r"(alienacao|aquisicao|transferencia|mudanca|troca|venda|compra) (d[eo] |do bloco de )?controle|novo controlador|controle acionario")
 _ROTINA = re.compile(r"relatorio|mensal|\brma\b|monitoramento|\bpmp\b|prestacao de contas|ata d[ae]")
@@ -67,6 +71,7 @@ def build(
     ownership: list[dict],
     cade_hits: dict[int, list[dict]] | None = None,
     offers: list[dict] | None = None,
+    prices: list[dict] | None = None,
 ) -> list[dict]:
     hoje = today()
     iso = hoje.isoformat()
@@ -221,6 +226,24 @@ def build(
         for h in hits[:2]:
             if h["d"] >= since(240):
                 add(cd, "CADE", h["d"], 9 if h.get("open") else 5, h["x"])
+
+    # --- preço: quem andou muito mais, ou muito menos, do que o mercado no último mês fechado
+    movers = [r for r in (prices or []) if r.get("m1") is not None and r.get("n", 0) >= 3]
+    if len(movers) >= 30:
+        med = statistics.median(r["m1"] for r in movers)
+        best: dict[int, dict] = {}
+        for r in movers:  # uma classe por companhia: a que mais fundos carregam
+            if r["cd"] not in best or r["n"] > best[r["cd"]]["n"]:
+                best[r["cd"]] = r
+        for cd, r in best.items():
+            ex = r["m1"] - med
+            # precisa destoar do mercado e também ser grande em termos absolutos
+            if (ex >= 30 and r["m1"] >= 25) or (ex <= -25 and r["m1"] <= -15):
+                sobe = ex > 0
+                txt = f"{r['t']} {'subiu' if sobe else 'caiu'} {abs(r['m1']):.0f}% em {MESES[int(r['d'][5:7]) - 1]}; a mediana do mercado foi de {med:+.0f}%"
+                if r.get("m3") is not None:
+                    txt += f". Em 3 meses: {r['m3']:+.0f}%"
+                add(cd, "PX_UP" if sobe else "PX_DOWN", r["d"], 12 if abs(ex) >= 45 else 8, txt)
 
     own = {o["cd"]: o for o in ownership}
     out = []

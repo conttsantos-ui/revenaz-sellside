@@ -1,9 +1,9 @@
 // Telas de fluxo e triagem: insiders, recompras, ofertas de ações, triagem, lista pessoal e ajuda.
 import {
   DB, S, h, clear, num, pct, mult, money, brl, price, qty, date, dateLong, month, today, ago, norm, SIT_EMISSOR, FAM_COLOR,
-  co, coName, marketCap, metrics, stalePx, watch,
+  co, coName, marketCap, metrics, priceInfo, capWarn, watch,
 } from "./core.js";
-import { thesisChip, pill, meter, star, tkCell, mcCell, seg, search, select, viewHead, table, columns, eventLine } from "./widgets.js";
+import { thesisChip, pill, meter, star, tkCell, mcCell, chg, seg, search, select, viewHead, table, columns, eventLine } from "./widgets.js";
 import { filters } from "./shell.js";
 import { openCompany } from "./company.js";
 
@@ -150,13 +150,14 @@ export function ecm(root) {
 export function scr(root) {
   const f = filters("scr", { pre: "", sec: "", listed: true, q: "" });
   const count = h("span.count");
-  const all = DB.fund.filter((x) => co(x.cd) && co(x.cd).r !== "C").map((x) => ({ cd: x.cd, c: co(x.cd), m: metrics(x.cd), o: DB.ownByCd.get(x.cd), s: DB.sitByCd.get(x.cd) }));
+  const all = DB.fund.filter((x) => co(x.cd) && co(x.cd).r !== "C").map((x) => ({ cd: x.cd, c: co(x.cd), m: metrics(x.cd), o: DB.ownByCd.get(x.cd), s: DB.sitByCd.get(x.cd), p: priceInfo(x.cd) }));
   const sectors = [...new Set(all.map((x) => x.c.s).filter(Boolean))].sort((a, b) => a.localeCompare(b, "pt-BR"));
   const PRE = {
     lev: (x) => x.m.lev >= 4, cash: (x) => !x.m.f.fin && x.m.f.dl < 0, disp: (x) => x.o && !x.o.ctl, ff: (x) => x.o?.ff != null && x.o.ff < 25,
     barata: (x) => x.m.evEbitda != null && x.m.evEbitda < 5, pvp: (x) => x.m.pvp != null && x.m.pvp < 1,
+    caiu: (x) => x.p?.m12 != null && x.p.m12 <= -40,
   };
-  const old = (x, text) => (stalePx(x.m.mc) && text !== "–" ? h("span.faint", { title: "Calculado com preço de mais de 4 meses" }, text, "*") : text);
+  const old = (x, text) => (capWarn(x.m.mc) && text !== "–" ? h("span.faint", { title: "Atenção: " + capWarn(x.m.mc) }, text, "*") : text);
   const rows = () => {
     const q = norm(f.q).trim();
     return all.filter((x) => (!f.listed || x.c.t) && (!f.sec || x.c.s === f.sec) && (!f.pre || PRE[f.pre](x)) && (!q || norm(x.c.n + " " + (x.c.t || []).join(" ")).includes(q)));
@@ -169,7 +170,9 @@ export function scr(root) {
     { k: "ebitda", label: "EBITDA", num: true, title: "EBITDA dos últimos 12 meses", cell: (x) => brl(x.m.f.ebitda), val: (x) => x.m.f.ebitda },
     { k: "mg", label: "Margem", num: true, cell: (x) => pct(x.m.margin), val: (x) => x.m.margin },
     { k: "lev", label: "Dív. líq./EBITDA", num: true, cell: (x) => mult(x.m.lev), val: (x) => x.m.lev },
-    { k: "mc", label: "Valor de mercado", num: true, title: "Aproximado: ações emitidas vezes o último preço conhecido. Com asterisco, o preço tem mais de 4 meses", cell: (x) => mcCell(x.cd), val: (x) => x.m.mc?.v },
+    { k: "mc", label: "Valor de mercado", num: true, title: "Aproximado: ações emitidas vezes o último preço conhecido. Com asterisco, o preço tem mais de 4 meses ou houve grupamento, desdobramento ou bonificação recente", cell: (x) => mcCell(x.cd), val: (x) => x.m.mc?.v },
+    { k: "m1", label: "Em 1 mês", num: true, title: "Variação do preço da ação em um mês, sem ajuste por proventos", cell: (x) => chg(x.p?.m1), val: (x) => x.p?.m1 },
+    { k: "m12", label: "Em 12 meses", num: true, title: "Variação do preço da ação em 12 meses, sem ajuste por proventos; fica em branco quando houve grupamento ou desdobramento", cell: (x) => chg(x.p?.m12), val: (x) => x.p?.m12 },
     { k: "ev", label: "EV/EBITDA", num: true, cell: (x) => old(x, mult(x.m.evEbitda)), val: (x) => x.m.evEbitda },
     { k: "pvp", label: "P/VP", num: true, cell: (x) => old(x, mult(x.m.pvp, 2)), val: (x) => x.m.pvp },
     { k: "ff", label: "Em circulação", num: true, title: "Ações em circulação sobre o total", cell: (x) => pct(x.o?.ff), val: (x) => x.o?.ff },
@@ -178,9 +181,9 @@ export function scr(root) {
   ], { rows: rows(), sort: { k: "mc", dir: -1 }, onRow: (x) => openCompany(x.cd), label: "Triagem de companhias" });
   const apply = () => { const r = rows(); tbl.update(r); count.textContent = `${num(r.length)} companhias`; };
   root.append(
-    viewHead("Triagem", `Números das demonstrações entregues à CVM (12 meses até ${date(DB.manifest.asof.fundamentals)}) e estrutura acionária do formulário de referência. Clique no título de uma coluna para ordenar. Valores com asterisco usam preço com mais de 4 meses.`),
+    viewHead("Triagem", `Números das demonstrações entregues à CVM (12 meses até ${date(DB.manifest.asof.fundamentals)}) e estrutura acionária do formulário de referência. Clique no título de uma coluna para ordenar. Valores com asterisco pedem conferência: o preço é antigo ou o número de ações mudou há pouco.`),
     h("div.filters",
-      seg([["", "Todas"], ["lev", "Dívida de 4x ou mais"], ["cash", "Caixa líquido"], ["barata", "EV/EBITDA abaixo de 5x"], ["pvp", "Abaixo do patrimônio"], ["disp", "Sem controlador"], ["ff", "Menos de 25% em circulação"]], f.pre, (v) => { f.pre = v; apply(); }, "Recorte"),
+      seg([["", "Todas"], ["lev", "Dívida de 4x ou mais"], ["cash", "Caixa líquido"], ["barata", "EV/EBITDA abaixo de 5x"], ["pvp", "Abaixo do patrimônio"], ["caiu", "Caiu 40% ou mais em 12 meses"], ["disp", "Sem controlador"], ["ff", "Menos de 25% em circulação"]], f.pre, (v) => { f.pre = v; apply(); }, "Recorte"),
       select("scr-sec", [["", "Qualquer setor"], ...sectors.map((x) => [x, x])], f.sec, (v) => { f.sec = v; apply(); }, "Setor"),
       check("scr-listed", "Só com ação negociada", f.listed, (v) => { f.listed = v; apply(); }),
       search("scr-q", f.q, (v) => { f.q = v; apply(); }), count),
@@ -231,7 +234,7 @@ export function ajuda(root, FN) {
     ["Programas de recompra e ofertas de ações", "CVM, dados abertos", dateLong(mf.today)],
     ["Atos de concentração", "CADE, editais e despachos no Diário Oficial da União", dateLong(a.cade)],
     ["Selic, CDI, IPCA e câmbio", "Banco Central, via BrasilAPI", dateLong(a.ptax)],
-    ["Cotações", a.quotes ? "B3, arquivo de fechamento" : "Ainda sem cotações da B3: o preço usado é o do último negócio declarado por insiders", a.quotes ? dateLong(a.quotes) : month(a.insiders)],
+    ["Preços", a.quotes ? "B3, arquivo de cotações históricas (fechamento diário)" : "Fechamento do último pregão de cada mês, calculado das carteiras de fundos publicadas pela CVM; onde nenhum fundo carrega o papel, o último negócio declarado por insiders", a.quotes ? dateLong(a.quotes) : a.px ? dateLong(a.px) : month(a.insiders)],
   ];
   root.append(
     viewHead("Ajuda, fontes e limites"),
@@ -254,7 +257,9 @@ export function ajuda(root, FN) {
         h("li", "Tudo aqui vem de documentos públicos lidos por programa. Classificação de assunto, casos de OPA e ligação de nomes do CADE com companhias abertas são automáticos e erram. Abra o documento antes de decidir."),
         h("li", "O número de sinais mede quanto se publicou de relevante sobre a companhia nos últimos meses, com peso maior para o que é recente. Não mede se a ação está barata nem se a tese vai dar certo."),
         h("li", "Preço e data de leilão das OPAs dependem da leitura do edital. O servidor de documentos da CVM limita os downloads, então parte dos editais ainda não foi lida: nesses casos o campo fica vazio."),
-        h("li", "Sem cotações da B3, o valor de mercado usa o último preço de negócio declarado por insiders, que pode ter semanas. Trate múltiplos e spreads como aproximação e informe o preço atual nas calculadoras."),
+        h("li", a.quotes
+          ? "Os preços são fechamentos da B3 sem ajuste por proventos, desdobramentos ou grupamentos."
+          : "O site da B3 recusa downloads automáticos, então o preço não é o de hoje: é o fechamento do último mês publicado nas carteiras de fundos, sem ajuste por proventos, desdobramentos ou grupamentos. Trate valor de mercado, múltiplos e diferenças de preço como aproximação e informe o preço atual nas calculadoras. Para ter cotações diárias, salve o arquivo de cotações históricas da B3 na pasta indicada no README e rode o pipeline."),
         h("li", "A CVM divulga os negócios de insiders com cerca de um mês de atraso. O CADE aparece quando o edital sai no Diário Oficial, dias depois da notificação."),
         h("li", "Não há notícias, relatórios de corretoras, dívida corporativa em mercado secundário nem dados de empresas fechadas além do que o CADE publica.")),
       h("h2", "Aviso"),

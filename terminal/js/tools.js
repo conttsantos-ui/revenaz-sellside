@@ -63,7 +63,7 @@ const CALCS = {
       const rows = [["Valor recebido por ação entregue", price(val)], ["Preço de empate do papel recebido", price((pa - cx) / r)]];
       if (days) rows.push(["Dias úteis até a liquidação", num(days)], ["CDI no mesmo período", sp(acc(cdi, days))], ["Spread anualizado", sp(ann(s, days))]);
       rows.push(["Papéis a vender para travar 1.000 ações entregues", num(1000 * r, 0)]);
-      return result(sp(s), "Spread da troca aos preços de hoje", rows, ["A trava só funciona se der para alugar e vender o papel recebido. Sem ela, você fica exposto à variação do papel de quem oferta, ao câmbio (se for BDR) e à diferença de liquidez entre os dois."]);
+      return result(sp(s), "Spread da troca aos preços informados", rows, ["A trava só funciona se der para alugar e vender o papel recebido. Sem ela, você fica exposto à variação do papel de quem oferta, ao câmbio (se for BDR) e à diferença de liquidez entre os dois."]);
     },
   },
   tag: {
@@ -136,7 +136,9 @@ export function calc(root) {
       return h("div.field", h("label", { for: id }, names[id] || label), inp);
     }));
     upd();
-    clear(box).append(h("p.lede", c.intro), h("div.calc", form, out));
+    // preços trazidos de uma oferta não são de hoje: dizer de quando são, só na calculadora que os recebeu
+    const from = k.from && k.from.tab === k.tab ? h("p.note", k.from.text) : null;
+    clear(box).append(h("p.lede", c.intro), from, h("div.calc", form, out));
   };
   root.append(
     viewHead("Calculadoras", `Contas em dias úteis (base 252), com os feriados nacionais. CDI de ${num(tx.CDI, 2)}% e Selic de ${num(tx.SELIC, 2)}% ao ano vêm do Banco Central; troque se quiser. Sem cotação ao vivo, informe o preço de mercado.`),

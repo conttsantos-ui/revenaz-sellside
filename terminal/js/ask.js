@@ -1,6 +1,6 @@
 // "Perguntar ao Claude": resumo de uma companhia a partir dos dados que a página já tem.
 // Só aparece para quem pode usar o recurso; a primeira pergunta pede consentimento.
-import { DB, S, h, add, clear, co, coName, metrics, date, brl, mult, pct, price, qty, OPA_TIPO, SIT_EMISSOR, thesisLabel, catLabel } from "./core.js";
+import { DB, S, h, add, clear, co, coName, metrics, priceInfo, date, brl, mult, pct, price, qty, signed, OPA_TIPO, SIT_EMISSOR, SRC_LONG, thesisLabel, catLabel } from "./core.js";
 
 let cap;
 const capability = () => (cap ||= window.claude?.use ? window.claude.use("sample").catch(() => null) : Promise.resolve(null));
@@ -16,7 +16,9 @@ function dossier(cd) {
   if (m) {
     const f = m.f;
     L.push(`Demonstrações até ${date(f.yd)} (12 meses): receita ${brl(f.rec)}, EBITDA ${brl(f.ebitda)}, lucro líquido ${brl(f.ll)}, dívida líquida ${brl(f.dl)}${m.lev != null ? ` (${mult(m.lev)} o EBITDA)` : ""}, caixa ${brl(f.cx)}, dívida de curto prazo ${brl(f.dcp)}, patrimônio líquido ${brl(f.pl)}.`);
-    if (m.mc) L.push(`Valor de mercado aproximado: ${brl(m.mc.v)} (preço de ${date(m.mc.d)}, fonte: ${m.mc.src === "B3" ? "fechamento B3" : "último negócio declarado por insiders"}).`);
+    if (m.mc) L.push(`Valor de mercado aproximado: ${brl(m.mc.v)} (preço de ${date(m.mc.d)}, fonte: ${SRC_LONG[m.mc.src]}).`);
+    const pi = priceInfo(cd);
+    if (pi) L.push(`Preço de ${pi.t || "ação " + pi.a}: ${price(pi.p)} em ${date(pi.d)} (${SRC_LONG[pi.src]})${pi.m1 != null ? `; variação em 1 mês ${signed(pi.m1)}` : ""}${pi.m12 != null ? `; em 12 meses ${signed(pi.m12)}` : ""}. Preços sem ajuste por proventos.`);
   }
   const o = DB.ownByCd.get(cd);
   if (o) L.push(`Acionistas relevantes: ${o.h.slice(0, 6).map((x) => `${x.n} ${pct(x.t, 1)}${x.c ? " (controlador)" : ""}`).join("; ") || "nenhum identificado"}. Ações em circulação: ${pct(o.ff, 1)}.`);

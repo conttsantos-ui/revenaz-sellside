@@ -91,7 +91,7 @@ export const norm = (t) => (t || "").normalize("NFD").replace(/[\u0300-\u036f]/g
 export const FAMILY = {
   deal: "Oferta e controle",
   mna: "M&A",
-  flow: "Fluxo acionário",
+  flow: "Fluxo e preço",
   cap: "Capital e reorganização",
   dist: "Crédito e alertas",
 };
@@ -100,7 +100,7 @@ export const FAM_ORDER = ["mna", "deal", "flow", "cap", "dist"];
 const T2F = {
   OPA: "deal", PUT: "deal", TAG: "deal", DELIST: "deal", PILL: "deal",
   MNA: "mna", RUMOR: "mna", CADE: "mna",
-  STAKE: "flow", SELLDOWN: "flow", INSIDER: "flow", INSIDER_V: "flow", BUYBACK: "flow", ACTIV: "flow",
+  STAKE: "flow", SELLDOWN: "flow", INSIDER: "flow", INSIDER_V: "flow", BUYBACK: "flow", ACTIV: "flow", PX_UP: "flow", PX_DOWN: "flow",
   RIGHTS: "cap", RECESSO: "cap", EXTRA: "cap", SPLIT: "cap",
   DISTRESS: "dist", LEVER: "dist", ACCT: "dist",
 };
@@ -113,6 +113,7 @@ const T_SHORT = {
   OPA: "OPA", PUT: "Put pós-leilão", TAG: "Tag along", DELIST: "Fechamento de capital", PILL: "Poison pill", MNA: "M&A", RUMOR: "Rumor", CADE: "CADE",
   STAKE: "Acúmulo de posição", SELLDOWN: "Redução de posição", INSIDER: "Insiders compram", INSIDER_V: "Insiders vendem", BUYBACK: "Recompra", ACTIV: "Ativismo",
   RIGHTS: "Direitos", RECESSO: "Recesso", EXTRA: "Provento extra", SPLIT: "Grupamento", DISTRESS: "Reestruturação", LEVER: "Alavancagem", ACCT: "Alerta contábil",
+  PX_UP: "Alta forte", PX_DOWN: "Queda forte",
 };
 export const thesisShort = (t) => T_SHORT[t] || DB.manifest.theses[t] || t;
 export const thesisFam = (t) => T2F[t] || "other";
@@ -231,17 +232,29 @@ export function findCompanies(q, limit = 8) {
   }
   return out.sort((a, b) => b[0] - a[0] || a[1].n.length - b[1].n.length).slice(0, limit).map((x) => x[1]);
 }
-/** Preço de referência: cotação da B3 quando existe; senão o último negócio declarado por insiders (pode estar velho). */
+/**
+ * Preço de referência de uma companhia (ou de uma classe de ação). Em ordem de preferência:
+ * cotação da B3, quando o pipeline recebeu o arquivo; fechamento de fim de mês tirado das carteiras
+ * de fundos (CVM); último negócio declarado por insiders. Sem classe, vale o papel mais negociado.
+ */
 export function refPrice(cd, cls) {
   const c = co(cd);
-  for (const t of c?.t || []) {
-    const q = DB.qByT.get(t);
-    if (q && (!cls || tickerClass(t) === cls)) return { p: q.c, d: q.d, src: "B3", t };
-  }
-  const px = (DB.pxByCd.get(cd) || []).filter((x) => !cls || x.a === cls).sort((a, b) => (a.d < b.d ? 1 : -1))[0];
-  return px ? { p: px.p, d: px.d, src: "insiders", a: px.a } : null;
+  const q = (c?.t || []).map((t) => DB.qByT.get(t)).filter((x) => x && (!cls || tickerClass(x.t) === cls)).sort((a, b) => (b.vol || 0) - (a.vol || 0))[0];
+  const px = (DB.pxByCd.get(cd) || []).filter((x) => !cls || x.a === cls).sort((a, b) => (a.d < b.d ? 1 : a.d > b.d ? -1 : (b.n || 0) - (a.n || 0)))[0];
+  if (q) return { p: q.p, d: q.d, src: "B3", t: q.t, a: tickerClass(q.t), q, row: (DB.pxByCd.get(cd) || []).find((x) => x.t === q.t) };
+  return px ? { p: px.p, d: px.d, src: px.s === "F" ? "fundos" : "insiders", a: px.a, t: px.t, row: px } : null;
 }
-export const tickerClass = (t) => ({ 3: "ON", 4: "PN", 5: "PNA", 6: "PNB", 11: "UNT" }[+t.replace(/^[A-Z0-9]{4}/, "").replace(/\D/g, "")] || "?");
+export const SRC_LONG = { B3: "fechamento da B3", fundos: "fechamento de fim de mês, tirado das carteiras de fundos publicadas pela CVM", insiders: "último negócio declarado por administradores e controladores" };
+export const SRC_SHORT = { B3: "fechamento", fundos: "fechamento do mês", insiders: "negócio de insider" };
+/** Preço principal com variações e série mensal. As variações vêm da B3 quando há cotação; senão, dos fechamentos mensais. */
+export function priceInfo(cd, cls) {
+  const r = refPrice(cd, cls);
+  if (!r) return null;
+  const row = r.row || {}, q = r.q || {};
+  const pick = (k) => (r.src === "B3" ? q[k] : r.src === "fundos" ? row[k] : null) ?? null;
+  return { ...r, d1: q.d1 ?? null, m1: pick("m1"), m3: pick("m3"), m6: r.src === "fundos" ? row.m6 ?? null : null, m12: pick("m12"), hi: q.hi ?? null, lo: q.lo ?? null, vol: q.vol ?? null, vn: q.vn, h: row.h || null, n: row.n, sp: row.sp, bk: row.bk };
+}
+export const tickerClass = (t) => ({ 3: "ON", 4: "PN", 5: "PNA", 6: "PNB", 7: "PNC", 8: "PND", 11: "UNT" }[+t.replace(/^[A-Z0-9]{4}/, "").replace(/\D/g, "")] || "?");
 /** Valor de mercado aproximado em R$ milhões (null quando só há preço de unit). */
 export function marketCap(cd) {
   const f = DB.fundByCd.get(cd);
@@ -250,10 +263,20 @@ export function marketCap(cd) {
   const p1 = on || pn, p2 = pn || on;
   if (!p1) return null;
   const sh = (f.on || 0) - (f.tes || 0);
-  return { v: (sh * p1.p + (f.pn || 0) * p2.p) / 1e6, d: p1.d < p2.d ? p1.d : p2.d, src: p1.src };
+  const v = (sh * p1.p + (f.pn || 0) * p2.p) / 1e6;
+  // menos de 2% do patrimônio é sinal de número de ações ou preço em unidade errada: melhor não mostrar
+  if (f.pl > 20 && v / f.pl < 0.02) return null;
+  const d = p1.d < p2.d ? p1.d : p2.d;
+  // grupamento, desdobramento ou bonificação recente: o número de ações e o preço podem estar em bases diferentes
+  const late = (k) => [p1.row?.[k], p2.row?.[k]].filter(Boolean).sort().pop();
+  const bk = late("bk"), sp = late("sp");
+  const base = (bk && days(bk, today()) <= 75) || (sp && sp >= addDays(d, -30));
+  return { v, d, src: p1.src, base: !!base };
 }
-/** Sem cotação da B3, o preço vem do último negócio de insider; com mais de 120 dias, tratamos como defasado. */
+/** Preço que não é da B3 e tem mais de 120 dias: tratamos como defasado. */
 export const stalePx = (mc) => !!mc && mc.src !== "B3" && days(mc.d, today()) > 120;
+/** Motivo para desconfiar do valor de mercado, em palavras; null quando não há. */
+export const capWarn = (mc) => (!mc ? null : mc.base ? "grupamento, desdobramento ou bonificação recente: o número de ações e o preço podem não estar na mesma base" : stalePx(mc) ? "preço com mais de 4 meses" : null);
 export function metrics(cd) {
   const f = DB.fundByCd.get(cd);
   if (!f) return null;

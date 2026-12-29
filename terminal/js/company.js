@@ -1,9 +1,9 @@
 // Fichas: companhia (painel rápido e página inteira), oferta pública e ato de concentração.
 import {
-  DB, S, h, add, clear, num, pct, mult, money, brl, price, qty, date, dateLong, month, today, ago, inDays, signed, stalePx,
-  SIT_EMISSOR, OPA_TIPO, OPA_OPEN, CADE_PILL, FAMILY, FAM_ORDER, catFam, co, coName, metrics, refPrice, tickerClass, docUrl, douUrl, extLink, go, needYears,
+  DB, S, h, add, clear, num, pct, mult, money, brl, price, qty, date, dateLong, month, today, ago, inDays, signed, stalePx, capWarn,
+  SIT_EMISSOR, OPA_TIPO, OPA_OPEN, CADE_PILL, FAMILY, FAM_ORDER, SRC_LONG, SRC_SHORT, catFam, co, coName, metrics, refPrice, priceInfo, tickerClass, docUrl, douUrl, extLink, go, needYears,
 } from "./core.js";
-import { thesisChip, opaPill, pill, star, seg, table, columns, segbar, eventLine, item } from "./widgets.js";
+import { thesisChip, opaPill, pill, star, seg, table, columns, line, chg, segbar, eventLine, item } from "./widgets.js";
 import { openPanel, closeBtn } from "./shell.js";
 import { askBlock } from "./ask.js";
 
@@ -39,12 +39,47 @@ export function signals(cd, limit = 99) {
     h("span.d", date(g.d)))));
 }
 
-export function kpis(cd) {
+/** Preço, variações e gráfico mensal. Só entra o que a fonte sustenta. */
+export function priceBlock(cd) {
+  const p = priceInfo(cd);
+  if (!p) return null;
+  const items = [];
+  const kv = (label, value, small) => items.push(h("div", h("dt", label), h("dd", value, small ? h("small", small) : null)));
+  kv(p.t ? `Preço de ${p.t}` : `Preço da ação ${p.a}`, price(p.p), `${SRC_SHORT[p.src]} de ${date(p.d)}`);
+  if (p.d1 != null) kv("No dia", chg(p.d1, 2));
+  if (p.m1 != null) kv("Em 1 mês", chg(p.m1));
+  if (p.m3 != null) kv("Em 3 meses", chg(p.m3));
+  if (p.m6 != null) kv("Em 6 meses", chg(p.m6));
+  if (p.m12 != null) kv("Em 12 meses", chg(p.m12));
+  if (p.hi != null) kv("Faixa de 52 semanas", `${num(p.lo, 2)} a ${num(p.hi, 2)}`);
+  if (p.vol != null) kv("Volume por dia", money(p.vol), `média de ${p.vn} ${p.vn === 1 ? "pregão" : "pregões"}`);
+  const out = [h("dl.kv", items)];
+  const others = (DB.pxByCd.get(cd) || []).filter((x) => x.a !== p.a);
+  if (others.length) out.push(h("p.dim", { style: "font-size:var(--fs-s)" }, "Outras classes: ", others.map((x) => `${x.t || x.a} ${price(x.p)} (${date(x.d)})`).join("; "), "."));
+  const months = DB.manifest.px_months || [];
+  if (p.h && p.h.filter((v) => v != null).length >= 2) {
+    out.push(line({ cats: months.map(month), values: p.h, fmt: (v) => num(v, v < 1 ? 3 : 2), fmtTip: price, name: "Fechamento", height: 160,
+      label: `Fechamento de ${p.t || coName(cd)} no último pregão de cada mês, de ${month(months[0])} a ${month(months[months.length - 1])}` }));
+  }
+  const notes = [];
+  if (p.h) notes.push(`Fechamento do último pregão de cada mês, calculado das carteiras de fundos publicadas pela CVM${p.src === "fundos" && p.n ? ` (${num(p.n)} ${p.n === 1 ? "fundo" : "fundos"} no dado mais recente)` : ""}. Sem ajuste por proventos, desdobramentos ou grupamentos.`);
+  if (p.src === "insiders") notes.push("O preço mais recente é o de um negócio declarado por administradores ou controladores, que pode não refletir o mercado.");
+  if (p.sp) notes.push(`Há documento sobre grupamento, desdobramento ou bonificação em ${date(p.sp)}: as variações que cruzam essa data não são mostradas.`);
+  else if (p.bk) notes.push("A série tem um salto de mais de três vezes entre dois meses, típico de grupamento ou desdobramento: as variações que cruzam o salto não são mostradas.");
+  if (stalePx({ src: p.src, d: p.d })) notes.push("Preço com mais de quatro meses: trate como defasado.");
+  out.push(h("p.faint", { style: "font-size:var(--fs-xs)" }, notes.join(" ")));
+  return out;
+}
+
+export function kpis(cd, withPrice) {
   const m = metrics(cd);
   if (!m) return null;
   const f = m.f, items = [];
   const kv = (label, value, small) => items.push(h("div", h("dt", label), h("dd", value, small ? h("small", small) : null)));
-  if (m.mc) kv("Valor de mercado", brl(m.mc.v), `aprox., preço ${stalePx(m.mc) ? "defasado " : ""}de ${date(m.mc.d)}`);
+  const pi = withPrice ? priceInfo(cd) : null;
+  if (pi) kv(pi.t ? `Preço de ${pi.t}` : "Preço", price(pi.p), `${SRC_SHORT[pi.src]} de ${date(pi.d)}`);
+  if (pi?.m1 != null) kv("Em 1 mês", chg(pi.m1), pi.m12 != null ? `em 12 meses, ${signed(pi.m12)}` : null);
+  if (m.mc) kv("Valor de mercado", [brl(m.mc.v), capWarn(m.mc) ? "*" : ""], `aprox., preço ${stalePx(m.mc) ? "defasado " : ""}de ${date(m.mc.d)}`);
   if (!f.fin) {
     if (m.ev != null) kv("Valor da firma", brl(m.ev), "mercado + dívida líquida");
     kv("Receita, 12 meses", brl(f.rec), f.g != null ? `${signed(f.g)} no ano` : null);
@@ -57,7 +92,7 @@ export function kpis(cd) {
   }
   kv("Lucro líquido, 12 meses", brl(f.ll), m.pl != null ? `P/L de ${mult(m.pl)}` : null);
   kv("Patrimônio líquido", brl(f.pl), m.pvp != null ? `P/VP de ${mult(m.pvp, 2)}` : null);
-  const src = m.mc?.src === "insiders" ? " O preço usado é o do último negócio declarado por administradores e controladores, que pode estar defasado." : "";
+  const src = m.mc ? ` O valor de mercado usa o ${SRC_LONG[m.mc.src]}${m.mc.src === "insiders" ? ", que pode estar defasado" : ""}.${m.mc.base ? " * Atenção: " + capWarn(m.mc) + "; confira antes de usar o valor de mercado e os múltiplos." : ""}` : "";
   return [h("dl.kv", items), h("p.faint", { style: "font-size:var(--fs-xs)" }, `Demonstrações ${f.base === "con" ? "consolidadas" : "individuais"} até ${date(f.yd)} (CVM).${src}`)];
 }
 
@@ -179,7 +214,7 @@ export function companyPanel(cd) {
     head(cd),
     c?.d ? h("p.dim", { style: "font-size:var(--fs-s)" }, c.d.length > 230 ? c.d.slice(0, 230) + "…" : c.d) : null,
     sec("Por que está no radar", signals(cd, 6)),
-    sec("Números", kpis(cd)),
+    sec("Números", kpis(cd, true) || priceBlock(cd)),
     sec("Oferta pública", opaCases(cd)),
     sec("Quem são os donos", ownership(cd, false)),
     sec("Últimos documentos", events(cd, { limit: 6 })),
@@ -214,6 +249,7 @@ export function companyPage(root, cd) {
       blk(".w6", "Por que está no radar", signals(cd) || h("div.empty", "Nenhum sinal de situação especial nos últimos meses.")),
       blk(".w6", "Números", kpis(cd) || h("div.empty", "Sem demonstrações financeiras padronizadas na CVM.")),
       blk(".w12", "Oferta pública", opaCases(cd)),
+      blk(".w6", "Preço", priceBlock(cd)),
       blk(".w6", "Quem são os donos", ownership(cd, true)),
       blk(".w6", "Administradores e controladores negociando", insiders(cd, true), h("a", { href: "#ins" }, "Ver o mercado todo")),
       blk(".w6", "Recompra de ações", buybacks(cd)),
@@ -241,19 +277,33 @@ export function opaPanel(o) {
     kv("Piso do tag along", price(o.ctl.p * (tag100 ? 1 : 0.8)), tag100 ? `100% do preço, regra do ${c.seg}` : `80% do preço (mínimo legal); 100% seria ${price(o.ctl.p)}`);
   }
   // o próprio negócio do controle não serve como preço de mercado
-  let ref = c && refPrice(o.cd);
-  if (ref && o.ctl && ref.src !== "B3" && ref.d === o.ctl.d) ref = null;
-  if (ref) kv("Último preço conhecido", price(ref.p), `${ref.src === "B3" ? "fechamento" : "negócio de insider"} de ${date(ref.d)}`);
+  let ref = c && refPrice(o.cd, o.tk?.length ? tickerClass(o.tk[0]) : undefined);
+  if (ref && o.ctl && ref.src === "insiders" && ref.d === o.ctl.d) ref = null;
+  const antes = (d) => (d < o.ini ? ", antes da oferta" : "");
+  if (ref) kv(ref.src === "insiders" ? "Último preço conhecido" : `Preço de mercado${ref.t ? " de " + ref.t : ""}`, price(ref.p), `${SRC_SHORT[ref.src]} de ${date(ref.d)}${antes(ref.d)}`);
+  if (ref && o.px && !o.ratio && OPA_OPEN.has(o.st)) kv("Da ação até o preço da oferta", chg(100 * (o.px / ref.p - 1)), `com o preço de ${date(ref.d)}`);
+  if (o.ratio && o.emp) {
+    kv(`Preço de ${o.ratio.em}`, price(o.emp.p), `${SRC_SHORT[o.emp.s === "B3" ? "B3" : "fundos"]} de ${date(o.emp.d)}`);
+    for (const [tk, r] of Object.entries(o.ratio)) {
+      const alvo = tk !== "em" && refPrice(o.cd, tickerClass(tk));
+      // só compara preços da mesma data: troca é conta de dois papéis no mesmo dia
+      if (alvo && alvo.src !== "insiders" && alvo.d === o.emp.d) kv(`Valor da troca por ${tk}`, price(r * o.emp.p), [chg(100 * ((r * o.emp.p) / alvo.p - 1)), ` sobre ${price(alvo.p)}, preços de ${date(alvo.d)}${antes(alvo.d)}`]);
+    }
+  }
   const toCalc = () => {
     const k = (S.calc ||= {});
+    const used = [];  // preços que foram junto, com a data de cada um
+    const take = (r, nome) => { if (r?.p != null) used.push(`${nome}: ${SRC_SHORT[r.src] || "preço"} de ${date(r.d)}`); return r?.p ?? ""; };
     if (o.ratio) {
       const [tk, r] = Object.entries(o.ratio).find(([key]) => key !== "em");
-      Object.assign(k, { tab: "troca", "x-r": r, "x-alvo": tk, "x-of": o.ratio.em, "x-pa": refPrice(o.cd, tickerClass(tk))?.p ?? "", "x-po": "", "x-data": o.dl || k["x-data"] || "" });
+      const pa = take(refPrice(o.cd, tickerClass(tk)), tk), po = take(o.emp && { p: o.emp.p, d: o.emp.d, src: o.emp.s === "B3" ? "B3" : "fundos" }, o.ratio.em);
+      Object.assign(k, { tab: "troca", "x-r": r, "x-alvo": tk, "x-of": o.ratio.em, "x-pa": pa, "x-po": po, "x-data": o.dl || k["x-data"] || "" });
     } else if (o.ctl && !o.px) {
-      Object.assign(k, { tab: "tag", "t-pc": o.ctl.p, "t-pct": tag100 ? "100" : "80", "t-m": ref?.p ?? "", "t-dpag": o.ctl.d || today() });
+      Object.assign(k, { tab: "tag", "t-pc": o.ctl.p, "t-pct": tag100 ? "100" : "80", "t-m": take(ref, "preço de mercado"), "t-dpag": o.ctl.d || today() });
     } else {
-      Object.assign(k, { tab: "caixa", "c-p": o.px ?? "", "c-m": ref?.p ?? "", "c-data": o.dl || "" });
+      Object.assign(k, { tab: "caixa", "c-p": o.px ?? "", "c-m": take(ref, "preço de mercado"), "c-data": o.dl || "" });
     }
+    k.from = used.length ? { tab: k.tab, text: `Dados de ${coName(o.cd).replace(/\.$/, "")}. Os preços vieram preenchidos com o último dado conhecido (${used.join("; ")}). Troque pelos preços de hoje antes de usar o resultado.` } : null;
     go("calc");
   };
   return h("div",
