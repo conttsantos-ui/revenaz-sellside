@@ -1,5 +1,5 @@
 // Screener: todas as companhias com registro na CVM, filtradas por setor, porte, margem, crescimento, alavancagem e múltiplo.
-import { h, set, C, Table, multiFilter, rangeFilter, segmented, toggle, icon, debounce } from '../ui.js';
+import { h, set, C, Table, multiFilter, rangeFilter, segmented, toggle, icon, debounce, audMark } from '../ui.js';
 import * as F from '../fmt.js';
 import * as S from '../store.js';
 import * as L from '../live.js';
@@ -29,7 +29,7 @@ export async function mount(el, ctx) {
   const col = {
     nome: C.text('nome', 'Companhia', (e) => e.nome, {
       width: 232,
-      cell: (e) => [h('a', { href: `#empresa-${e.cd}`, title: e.razao }, e.nome), e.sit !== 'A' ? h('span', { class: 'sub2' }, e.sit === 'C' ? 'cancelada' : 'suspensa') : null],
+      cell: (e) => [h('a', { href: `#empresa-${e.cd}`, title: e.razao }, e.nome), audMark(e), e.sit !== 'A' ? h('span', { class: 'sub2' }, e.sit === 'C' ? 'cancelada' : 'suspensa') : null],
     }),
     setor: C.text('setor', 'Setor', (e) => e.setor, { width: 178 }),
     uf: C.text('uf', 'UF', (e) => e.uf, { width: 40 }),

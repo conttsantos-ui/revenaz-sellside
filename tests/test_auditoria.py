@@ -1,0 +1,94 @@
+"""Conferências automáticas num warehouse de mentira: cada verificação com um caso que fecha e um que não fecha."""
+from __future__ import annotations
+
+from datetime import date as D
+
+import duckdb
+import pytest
+
+from pipeline import auditoria
+
+
+def _warehouse():
+    con = duckdb.connect()
+    con.execute("""CREATE TABLE empresa (cd_cvm INTEGER, nome VARCHAR, tickers VARCHAR[], situacao VARCHAR, dt_cancelamento DATE,
+        acoes_estado VARCHAR, acoes_fonte VARCHAR, acoes_total DOUBLE, acoes_tesouraria DOUBLE, dt_acoes DATE, acoes_alt DOUBLE,
+        acoes_alt_dt DATE, acoes_fator DOUBLE, acoes_t0 DATE, lpa_motivo VARCHAR, lpa_erro DOUBLE, lpa_margem DOUBLE,
+        lpa_media DOUBLE, lpa_de DOUBLE, lucro_c_fonte VARCHAR, minoritarios DOUBLE, patrimonio_liquido DOUBLE, tpl VARCHAR,
+        ebit DOUBLE, da DOUBLE, ativo_total DOUBLE, receita DOUBLE, base VARCHAR, dt_base DATE, visoes INTEGER)""")
+    row = dict(situacao="ATIVO", dt_cancelamento=None, acoes_estado="ok", acoes_fonte="FRE", acoes_total=1e6, acoes_tesouraria=0.0,
+               dt_acoes=D(2026, 9, 30), acoes_alt=None, acoes_alt_dt=None, acoes_fator=None, acoes_t0=None, lpa_motivo="confere",
+               lpa_erro=0.001, lpa_margem=0.002, lpa_media=None, lpa_de=None, lucro_c_fonte="informado", minoritarios=0.0,
+               patrimonio_liquido=500.0, tpl="geral", ebit=50.0, da=10.0, ativo_total=1000.0, receita=400.0, base="LTM",
+               dt_base=D(2026, 9, 30), visoes=1)
+    cos = [
+        dict(row, cd_cvm=1, nome="LIMPA", tickers=["LIMP3"]),
+        dict(row, cd_cvm=2, nome="TORTA", tickers=["TORT3"], acoes_estado="divergente", acoes_alt=1.2e6, acoes_alt_dt=D(2026, 3, 1),
+             lpa_motivo="fator", lpa_media=1e5, lucro_c_fonte="falta", minoritarios=200.0, da=None, base="Exercício",
+             dt_base=D(2025, 12, 31)),
+        dict(row, cd_cvm=3, nome="FECHADA", tickers=None, lpa_motivo=None, lucro_c_fonte="total"),
+    ]
+    cols = list(cos[0])
+    con.executemany(f"INSERT INTO empresa ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})", [[c[k] for k in cols] for c in cos])
+    con.execute("CREATE TABLE fin_ltm (cd_cvm INTEGER, imobilizado DOUBLE, intangivel DOUBLE)")
+    con.execute("INSERT INTO fin_ltm VALUES (1, 300, 50), (2, 300, 50), (3, 0, 0)")
+    con.execute("CREATE TABLE fin_tri (cd_cvm INTEGER, dt_fim DATE)")
+    con.execute("INSERT INTO fin_tri VALUES (1, DATE '2026-09-30'), (3, DATE '2026-09-30')")
+    con.execute("CREATE TABLE fin_anual (cd_cvm INTEGER, dt_fim DATE, receita DOUBLE, ativo_total DOUBLE)")
+    con.execute("INSERT INTO fin_anual VALUES (1, DATE '2024-12-31', 380, 950), (1, DATE '2025-12-31', 400, 1000), "
+                "(2, DATE '2024-12-31', 380, 950000), (2, DATE '2025-12-31', 400, 1000)")
+    con.execute("CREATE TABLE fin_escala (cd_cvm INTEGER, doc VARCHAR, dt_refer DATE, unidade BOOLEAN, expoente INTEGER)")
+    con.execute("INSERT INTO fin_escala VALUES (1, 'DFP', DATE '2025-12-31', false, 0), (3, 'DFP', DATE '2024-12-31', true, 1)")
+    con.execute("""CREATE TABLE fin_raw (cd_cvm INTEGER, doc VARCHAR, consol VARCHAR, stmt VARCHAR, dt_refer DATE, dt_ini DATE,
+        dt_fim DATE, cd_conta VARCHAR, ds_conta VARCHAR, vl DOUBLE, tpl VARCHAR)""")
+    def filing(cd, doc, dt, ativo, passivo, lucro):
+        ini = D(dt.year, 1, 1)
+        rows = [("BPA", None, "1", ativo), ("BPA", None, "1.01", ativo * 0.4), ("BPA", None, "1.02", ativo * 0.6),
+                ("BPP", None, "2", passivo), ("BPP", None, "2.01", passivo * 0.3), ("BPP", None, "2.02", passivo * 0.2),
+                ("BPP", None, "2.03", passivo * 0.5),
+                ("DRE", ini, "3.01", 100.0), ("DRE", ini, "3.02", -60.0), ("DRE", ini, "3.03", 40.0), ("DRE", ini, "3.04", -15.0),
+                ("DRE", ini, "3.05", 25.0), ("DRE", ini, "3.06", -5.0), ("DRE", ini, "3.07", 20.0), ("DRE", ini, "3.08", -6.0),
+                ("DRE", ini, "3.09", 14.0), ("DRE", ini, "3.10", 0.0), ("DRE", ini, "3.11", lucro)]
+        con.executemany("INSERT INTO fin_raw VALUES (?, ?, 'con', ?, ?, ?, ?, ?, '', ?, 'geral')",
+                        [(cd, doc, stmt, dt, i, dt, conta, vl) for stmt, i, conta, vl in rows])
+    filing(1, "DFP", D(2025, 12, 31), 1000.0, 1000.0, 14.0)
+    filing(1, "ITR", D(2026, 9, 30), 1000.0, 1000.0, 14.0)
+    filing(2, "DFP", D(2025, 12, 31), 1000.0, 990.0, 19.0)          # balanço não fecha e o lucro não soma, na entrega mais recente
+    filing(3, "DFP", D(2025, 12, 31), 1000.0, 1000.0, 14.0)
+    filing(3, "ITR", D(2026, 9, 30), 1000.0, 1000.0, 14.0)
+    con.execute("CREATE TABLE cotacao (cd_cvm INTEGER, ticker VARCHAR, classe VARCHAR, preco DOUBLE, dt DATE, fundos INTEGER)")
+    con.execute("INSERT INTO cotacao VALUES (1, 'LIMP3', 'ON', 10, DATE '2026-11-30', 40)")
+    return con
+
+
+def test_cada_conferencia_tem_o_seu_veredito():
+    con = _warehouse()
+    auditoria.build(con)
+    got = {(cd, item): (nivel, texto) for cd, item, nivel, texto in con.execute("SELECT * FROM auditoria").fetchall()}
+    # companhia limpa: tudo em ordem
+    assert {item: got[1, item][0] for item in auditoria.ITEMS} == dict.fromkeys(auditoria.ITEMS, "ok")
+    assert "1.000.000" in got[1, "acoes"][1] and "40 fundos" in got[1, "cotacao"][1]
+    # companhia torta: cada problema no seu item, com a frase que diz o que fazer
+    assert got[2, "acoes"][0] == "atencao" and "1.200.000" in got[2, "acoes"][1]
+    assert got[2, "lpa"][0] == "atencao" and "100.000 ações" in got[2, "lpa"][1]
+    assert got[2, "lucro"][0] == "nota" and "P/L" in got[2, "lucro"][1] and "40,0% do patrimônio" in got[2, "lucro"][1]
+    assert got[2, "ebitda"][0] == "atencao" and "subestimado" in got[2, "ebitda"][1]
+    assert got[2, "escala"][0] == "atencao" and "R$ 950,0 mi" in got[2, "escala"][1]
+    assert got[2, "balanco"][0] == "atencao" and got[2, "resultado"][0] == "atencao"
+    assert got[2, "cotacao"][0] == "nota" and "Sem cotação" in got[2, "cotacao"][1]
+    assert got[2, "prazo"][0] == "atencao"
+    # sem ações negociadas não há conferência de cotação; a escala corrigida vira nota
+    assert (3, "cotacao") not in got and (3, "lpa") not in got
+    assert got[3, "escala"][0] == "nota" and "DFP de 2024" in got[3, "escala"][1]
+
+
+def test_frases_do_lucro_por_acao():
+    f = auditoria.lpa_verdict
+    assert f(None, None, None, None, None, 1e6) is None
+    assert f("confere", 0.004, 0.001, None, None, 1e6)[0] == "ok"
+    assert "arredondado" in f("confere", 0.2, 0.25, None, None, 1e6)[1]
+    nivel, texto = f("media", 0.5, 0.001, 213_708_234, 199_959_554, 474_511_000)
+    assert nivel == "nota" and "de 199.959.554 para 474.511.000" in texto and "213.708.234" in texto
+    assert f("fator", 0.9, 0.001, 1_017_114, None, 10_171_150)[0] == "atencao"
+    assert f("fontes", 0.3, 0.001, None, None, 1e6)[0] == "nota" and f("nao_confere", 0.3, 0.001, None, None, 1e6)[0] == "atencao"
+    assert f("depois", 0.3, 0.001, None, None, 1e6)[0] == "nota" and f("sem_controlador", 0, 0, None, None, 1e6)[0] == "nota"

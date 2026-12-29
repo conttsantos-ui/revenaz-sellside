@@ -26,9 +26,12 @@ Regras principais
 """
 from __future__ import annotations
 
+from collections import defaultdict
+from pathlib import Path
+
 import duckdb
 
-from . import config
+from . import config, escala
 from .util import log
 
 FIN_GLOB = str(config.WAREHOUSE / "cvm" / "fin")
@@ -74,6 +77,7 @@ def _flow_sql() -> str:
         max(vl) FILTER ({dre} AND {lvl2} AND regexp_matches(ds_norm,
             '^lucro ?(/|ou) ?prejuizo( liquido)?( consolidado)? do periodo')) AS lucro_liquido,
         max(vl) FILTER ({dre} AND {lvl3} AND ds_norm LIKE 'atribuido a%socios da empresa controladora%') AS lucro_controlador,
+        max(vl) FILTER ({dre} AND {lvl3} AND ds_norm LIKE 'atribuido a%socios nao controladores%') AS lucro_minoritarios,
         abs(max(vl) FILTER ({dva} AND {lvl3} AND ds_norm LIKE 'depreciacao, amortizacao e exaustao%')) AS da_dva,
         sum(vl) FILTER ({dfc} AND cd_conta LIKE '6.01.01.%' AND vl > 0
             AND regexp_matches(ds_norm, '{_DA}') AND NOT regexp_matches(ds_norm, '{_NOT_DA}')) AS da_dfc,
@@ -114,13 +118,71 @@ def _stock_sql() -> str:
     """
 
 
+def scale_fixes(con: duckdb.DuckDBPyConnection) -> int:
+    """
+    Tabela ``fin_escala``: uma linha por entrega, com a escala declarada (``unidade`` = em reais) e a correção
+    (``expoente`` de mil; 0 = a declaração está certa). Ver ``pipeline/escala.py``. Devolve quantas entregas corrige.
+    """
+    con.execute("""CREATE OR REPLACE TABLE fin_escala (cd_cvm INTEGER, doc VARCHAR, dt_refer DATE, unidade BOOLEAN,
+                   expoente INTEGER)""")
+    if not list(Path(FIN_GLOB).glob("esc_*.parquet")):
+        log("fin: sem a escala declarada das entregas (rode a carga da CVM); nenhuma correção de escala")
+        return 0
+    filings: dict[int, dict[tuple, dict]] = defaultdict(dict)
+    for cd, doc, consol, dt, unit, ativo, ativo_ant, dt_ant in con.execute(f"""
+        SELECT cd_cvm, doc, consol, dt_refer, escala LIKE 'UNI%', ativo, ativo_ant, dt_ant
+        FROM read_parquet('{FIN_GLOB}/esc_*.parquet') ORDER BY cd_cvm, dt_refer, doc, consol
+    """).fetchall():
+        f = filings[cd].setdefault((doc, dt), {"unit": bool(unit), "cur": {}, "prev": {}, "dt_ant": None, "capital": None})
+        if ativo:
+            f["cur"][consol] = ativo
+        if ativo_ant and dt_ant:
+            f["prev"][consol] = ativo_ant
+            f["dt_ant"] = dt_ant
+    # Capital social realizado de cada entrega (como a carga o deixou) e o capital em reais do formulário de referência.
+    for cd, doc, dt, capital in con.execute(f"""
+        SELECT cd_cvm, doc, dt_refer, max(vl)
+        FROM read_parquet(['{FIN_GLOB}/dfp_*.parquet', '{FIN_GLOB}/itr_*.parquet'])
+        WHERE stmt = 'BPP' AND vl > 0 AND lower(strip_accents(ds_conta)) LIKE 'capital social realizado%'
+        GROUP BY ALL
+    """).fetchall():
+        if (doc, dt) in filings.get(cd, {}):
+            filings[cd][(doc, dt)]["capital"] = capital
+    fre = Path(FIN_GLOB).parent / "fre_capital.parquet"
+    capital_fre: dict[int, float] = {}
+    if fre.exists():
+        capital_fre = dict(con.execute(f"""
+            WITH k AS (
+                SELECT CNPJ_Companhia AS cnpj, TRY_CAST(Valor_Capital AS DOUBLE) AS valor,
+                       dense_rank() OVER (PARTITION BY CNPJ_Companhia
+                                          ORDER BY Data_Referencia DESC, TRY_CAST(Versao AS INTEGER) DESC) AS r
+                FROM '{fre}' WHERE Tipo_Capital IN ('Capital Integralizado', 'Capital Emitido', 'Capital Subscrito'))
+            SELECT c.cd_cvm, median(k.valor)
+            FROM k JOIN (SELECT DISTINCT cnpj, cd_cvm FROM '{Path(FIN_GLOB).parent / "cad.parquet"}') c USING (cnpj)
+            WHERE k.r = 1 AND k.valor > 0 GROUP BY 1
+        """).fetchall())
+    rows = []
+    for cd, items in filings.items():
+        fixes = escala.fix([escala.Filing(doc, dt, f["unit"], f["cur"], f["prev"], f["dt_ant"], f["capital"])
+                            for (doc, dt), f in items.items()], capital_fre.get(cd))
+        rows += [(cd, doc, dt, f["unit"], fixes.get((doc, dt), 0)) for (doc, dt), f in items.items()]
+    con.executemany("INSERT INTO fin_escala VALUES (?, ?, ?, ?, ?)", rows)
+    return sum(1 for r in rows if r[4])
+
+
 def build(con: duckdb.DuckDBPyConnection) -> None:
-    log("fin: lendo contas reportadas")
+    fixed = scale_fixes(con)
+    log(f"fin: lendo contas reportadas ({fixed} entregas com a escala corrigida)")
+    # A carga divide por mil tudo o que a entrega declara em reais. Duas correções aqui: a entrega que declarou a
+    # escala errada volta ao lugar (fin_escala), e o lucro por ação, que é sempre em reais por ação, volta ao que veio.
     con.execute(f"""
         CREATE OR REPLACE TEMP TABLE all_fin AS
-        SELECT cd_cvm, doc, consol, stmt, dt_refer, dt_ini, dt_fim, cd_conta, ds_conta, vl, fixed,
-               lower(strip_accents(ds_conta)) AS ds_norm
-        FROM read_parquet(['{FIN_GLOB}/dfp_*.parquet', '{FIN_GLOB}/itr_*.parquet'])
+        SELECT f.cd_cvm, f.doc, f.consol, f.stmt, f.dt_refer, f.dt_ini, f.dt_fim, f.cd_conta, f.ds_conta,
+               f.vl * CASE WHEN f.stmt = 'DRE' AND f.cd_conta LIKE '3.99%' THEN (CASE WHEN x.unidade THEN 1000 ELSE 1 END)
+                           ELSE power(1000, coalesce(x.expoente, 0)) END AS vl,
+               f.fixed, lower(strip_accents(f.ds_conta)) AS ds_norm
+        FROM read_parquet(['{FIN_GLOB}/dfp_*.parquet', '{FIN_GLOB}/itr_*.parquet']) f
+        LEFT JOIN fin_escala x USING (cd_cvm, doc, dt_refer)
     """)
 
     # Visão preferida por documento: consolidado se a companhia apresentou ativo consolidado.
@@ -164,6 +226,66 @@ def build(con: duckdb.DuckDBPyConnection) -> None:
         ALTER TABLE fluxo ADD COLUMN da DOUBLE;
         UPDATE fluxo SET da = CASE WHEN tpl = 'geral' THEN coalesce(nullif(da_dva, 0), da_dfc) END;
     """)
+    # A linha "atribuído aos sócios da controladora" existe em toda DRE consolidada, mas desde 2021 muita companhia
+    # a entrega zerada. Zero ali, com lucro diferente de zero e nada atribuído aos não controladores, é "não
+    # informado", e não "lucro zero": some da conta em vez de entrar como zero nas somas.
+    con.execute("""
+        UPDATE fluxo SET lucro_controlador = NULL
+        WHERE coalesce(lucro_controlador, 0) = 0 AND coalesce(lucro_minoritarios, 0) = 0
+          AND abs(coalesce(lucro_liquido, 0)) > 1
+    """)
+    # Início do exercício declarado errado no DFP (01/12 em vez de 01/01, ou a data de constituição repetida todo ano):
+    # o exercício começa no dia seguinte ao fim do anterior, e nunca cobre menos dias que os nove meses do próprio
+    # ITR. As duas regras só alongam o período, até doze meses; exercícios curtos de verdade (primeiro ano, mudança
+    # de data de encerramento) não têm DFP um ano antes nem ITR mais longo, e ficam como estão.
+    con.execute("""
+        CREATE OR REPLACE TABLE fin_periodo AS
+        WITH dfp AS (
+            SELECT cd_cvm, dt_refer, min(dt_ini) AS dt_ini FROM fluxo WHERE doc = 'DFP' GROUP BY ALL),
+        itr AS (
+            SELECT cd_cvm, dt_refer, min(dt_ini) AS dt_ini FROM fluxo WHERE doc = 'ITR' GROUP BY ALL),
+        cand AS (
+            SELECT d.cd_cvm, d.dt_refer, d.dt_ini AS declarado,
+                   (SELECT max(p.dt_refer) + INTERVAL 1 DAY FROM dfp p
+                    WHERE p.cd_cvm = d.cd_cvm AND date_diff('day', p.dt_refer, d.dt_refer) BETWEEN 360 AND 370) AS pelo_anterior,
+                   (SELECT min(i.dt_ini) FROM itr i
+                    WHERE i.cd_cvm = d.cd_cvm AND date_diff('day', i.dt_refer, d.dt_refer) BETWEEN 80 AND 100
+                      AND date_diff('day', i.dt_ini, i.dt_refer) > date_diff('day', d.dt_ini, d.dt_refer)) AS pelo_itr
+            FROM dfp d)
+        SELECT cd_cvm, dt_refer, declarado, CAST(coalesce(pelo_anterior, pelo_itr) AS DATE) AS dt_ini,
+               CASE WHEN pelo_anterior IS NOT NULL THEN 'anterior' ELSE 'itr' END AS regra
+        FROM cand
+        -- diferença de poucos dias é calendário (29 de fevereiro, exercício de 52 semanas), não erro
+        WHERE date_diff('day', CAST(coalesce(pelo_anterior, pelo_itr) AS DATE), declarado) > 7
+          AND date_diff('day', CAST(coalesce(pelo_anterior, pelo_itr) AS DATE), dt_refer) BETWEEN 300 AND 372
+    """)
+    con.execute("""
+        UPDATE fluxo AS f SET dt_ini = p.dt_ini
+        FROM fin_periodo p
+        WHERE f.doc = 'DFP' AND f.cd_cvm = p.cd_cvm AND f.dt_refer = p.dt_refer AND f.dt_ini = p.declarado
+    """)
+    n_periodo = con.execute("SELECT count(*) FROM fin_periodo").fetchone()[0]
+    if n_periodo:
+        log(f"fin: {n_periodo:,} DFP com o início do exercício corrigido")
+    # Entregas que podem ser somadas a uma vizinha de outra visão (individual × consolidado) sem trocar de empresa:
+    # "estreia" = consolidada cujo comparativo consolidado do exercício anterior vem vazio (ou igual ao individual),
+    # quando a DFP daquele exercício era só individual: a companhia não tinha o que consolidar antes;
+    # "neutra"  = consolidado e individual com o mesmo ativo total: as controladas não pesam, tanto faz a visão.
+    con.execute(f"""
+        CREATE OR REPLACE TEMP TABLE passagem AS
+        WITH e AS (
+            SELECT cd_cvm, doc, dt_refer,
+                   max(ativo) FILTER (consol = 'con') AS con, max(ativo) FILTER (consol = 'ind') AS ind,
+                   max(ativo_ant) FILTER (consol = 'con') AS con_ant, max(dt_ant) AS dt_ant
+            FROM read_parquet('{FIN_GLOB}/esc_*.parquet') GROUP BY ALL)
+        SELECT b.cd_cvm, b.doc, b.dt_refer,
+               coalesce(b.con > 0 AND coalesce(a.con, 0) = 0
+                        AND (coalesce(b.con_ant, 0) = 0
+                             OR (a.ind > 0 AND abs(log10(b.con_ant / a.ind) - 3 * round(log10(b.con_ant / a.ind) / 3))
+                                               <= log10(1.01))), false) AS estreia,
+               coalesce(b.con > 0 AND b.ind > 0 AND abs(b.con - b.ind) <= 0.005 * b.con, false) AS neutra
+        FROM e b LEFT JOIN e a ON a.cd_cvm = b.cd_cvm AND a.doc = 'DFP' AND a.dt_refer = b.dt_ant
+    """)
     con.execute(f"""
         CREATE OR REPLACE TEMP TABLE estoque AS
         SELECT cd_cvm, doc, dt_refer, consol, any_value(tpl) AS tpl, {_stock_sql()}
@@ -195,16 +317,17 @@ def build(con: duckdb.DuckDBPyConnection) -> None:
     # isolado, na maior. No 1º trimestre as duas coincidem.
     con.execute(f"""
         CREATE OR REPLACE TEMP TABLE itr_periodos AS
-        SELECT *,
-               min(dt_ini) OVER w AS ini_exercicio,
-               max(dt_ini) OVER w AS ini_trimestre
-        FROM fluxo WHERE doc = 'ITR'
-        WINDOW w AS (PARTITION BY cd_cvm, dt_refer, consol)
+        SELECT f.*, coalesce(g.estreia, false) AS estreia, coalesce(g.neutra, false) AS neutra,
+               min(f.dt_ini) OVER w AS ini_exercicio,
+               max(f.dt_ini) OVER w AS ini_trimestre
+        FROM fluxo f LEFT JOIN passagem g USING (cd_cvm, doc, dt_refer)
+        WHERE f.doc = 'ITR'
+        WINDOW w AS (PARTITION BY f.cd_cvm, f.dt_refer, f.consol)
     """)
     acum = ", ".join(f"a.{c} AS {c}_acum" for c in FLOW)
     con.execute(f"""
         CREATE OR REPLACE TEMP TABLE itr_acum AS
-        SELECT a.cd_cvm, a.dt_refer, a.consol, a.tpl, a.ini_exercicio,
+        SELECT a.cd_cvm, a.dt_refer, a.consol, a.tpl, a.ini_exercicio, a.neutra,
                {", ".join(f"a.{c}" for c in FLOW)}
         FROM itr_periodos a WHERE a.dt_ini = a.ini_exercicio
     """)
@@ -216,15 +339,16 @@ def build(con: duckdb.DuckDBPyConnection) -> None:
     con.execute(f"""
         CREATE OR REPLACE TEMP TABLE tri_123 AS
         SELECT q.cd_cvm, q.dt_refer AS dt_fim, q.consol, q.tpl, q.ini_exercicio,
+               q.estreia OR q.neutra AS passa, q.neutra,
                {q_dre}, {q_cash}
         FROM itr_periodos q
         JOIN itr_acum a USING (cd_cvm, dt_refer, consol)
         LEFT JOIN itr_acum p
-          ON p.cd_cvm = q.cd_cvm AND p.consol = q.consol AND p.ini_exercicio = q.ini_exercicio
+          ON p.cd_cvm = q.cd_cvm AND p.ini_exercicio = q.ini_exercicio
          AND p.dt_refer = (
                SELECT max(x.dt_refer) FROM itr_acum x
-               WHERE x.cd_cvm = q.cd_cvm AND x.consol = q.consol
-                 AND x.ini_exercicio = q.ini_exercicio AND x.dt_refer < q.dt_refer)
+               WHERE x.cd_cvm = q.cd_cvm AND x.ini_exercicio = q.ini_exercicio AND x.dt_refer < q.dt_refer)
+         AND (p.consol = q.consol OR q.estreia OR q.neutra OR p.neutra)
         WHERE q.dt_ini = q.ini_trimestre
           -- sem o acumulado anterior não dá para isolar o fluxo de caixa do trimestre
           AND (q.ini_trimestre = q.ini_exercicio OR p.cd_cvm IS NOT NULL)
@@ -233,15 +357,18 @@ def build(con: duckdb.DuckDBPyConnection) -> None:
     q4 = ", ".join(f"y.{c} - a.{c} AS {c}" for c in FLOW)
     con.execute(f"""
         CREATE OR REPLACE TEMP TABLE tri_4 AS
-        SELECT y.cd_cvm, y.dt_fim, y.consol, y.tpl, y.dt_ini AS ini_exercicio, {q4}
+        SELECT y.cd_cvm, y.dt_fim, y.consol, y.tpl, y.dt_ini AS ini_exercicio,
+               coalesce(g.estreia OR g.neutra, false) AS passa, coalesce(g.neutra, false) AS neutra, {q4}
         FROM fin_anual y
         JOIN itr_acum a
-          ON a.cd_cvm = y.cd_cvm AND a.consol = y.consol AND a.ini_exercicio = y.dt_ini
+          ON a.cd_cvm = y.cd_cvm AND a.ini_exercicio = y.dt_ini
          AND a.dt_refer = (
                SELECT max(x.dt_refer) FROM itr_acum x
-               WHERE x.cd_cvm = y.cd_cvm AND x.consol = y.consol AND x.ini_exercicio = y.dt_ini)
+               WHERE x.cd_cvm = y.cd_cvm AND x.ini_exercicio = y.dt_ini)
+        LEFT JOIN passagem g ON g.cd_cvm = y.cd_cvm AND g.doc = 'DFP' AND g.dt_refer = y.dt_fim
         WHERE y.meses = 12
           AND date_diff('day', a.dt_refer, y.dt_fim) BETWEEN 80 AND 100
+          AND (a.consol = y.consol OR coalesce(g.estreia OR g.neutra, false) OR a.neutra)
     """)
     con.execute(f"""
         CREATE OR REPLACE TABLE fin_tri AS
@@ -262,28 +389,44 @@ def build(con: duckdb.DuckDBPyConnection) -> None:
 
     # ------------------------------------------------------------------ LTM
     # Soma dos quatro trimestres mais recentes, se forem consecutivos; senão, o último exercício.
-    ltm_sum = ", ".join(f"sum({c}) AS {c}" for c in FLOW)
+    # O lucro dos controladores só entra se os quatro trimestres o informam (no individual, é o próprio lucro).
+    parent = "coalesce(lucro_controlador, CASE WHEN consol = 'ind' THEN lucro_liquido END)"
+    ltm_sum = ", ".join(
+        f"CASE WHEN count({parent}) = count(*) THEN sum({parent}) END AS {c}" if c == "lucro_controlador"
+        else f"sum({c}) AS {c}" for c in FLOW)
+    con.execute("""
+        CREATE OR REPLACE TEMP TABLE tri_flag AS
+        SELECT cd_cvm, dt_fim, bool_or(passa) AS passa, bool_or(neutra) AS neutra
+        FROM (SELECT cd_cvm, dt_fim, passa, neutra FROM tri_123
+              UNION ALL SELECT cd_cvm, dt_fim, passa, neutra FROM tri_4)
+        GROUP BY ALL
+    """)
     con.execute(f"""
         CREATE OR REPLACE TABLE fin_ltm AS
         WITH ranked AS (
-            SELECT *, row_number() OVER (PARTITION BY cd_cvm ORDER BY dt_fim DESC) AS rn
-            FROM fin_tri
+            -- do mais recente para trás: "lead" é o trimestre anterior no tempo
+            SELECT t.*, row_number() OVER w AS rn, lead(t.consol) OVER w AS consol_ant,
+                   coalesce(g.passa, false) AS passa, coalesce(lead(g.neutra) OVER w, false) AS neutra_ant
+            FROM fin_tri t LEFT JOIN tri_flag g USING (cd_cvm, dt_fim)
+            WINDOW w AS (PARTITION BY t.cd_cvm ORDER BY t.dt_fim DESC)
         ),
         last4 AS (
             SELECT cd_cvm, max(dt_fim) AS dt_fim, min(dt_fim) AS primeiro, count(*) AS n,
                    any_value(consol ORDER BY dt_fim DESC) AS consol,
                    any_value(tpl ORDER BY dt_fim DESC) AS tpl,
                    count(DISTINCT consol) AS visoes,
+                   -- trimestres de visões diferentes só se somam quando a passagem entre eles é válida
+                   bool_and(rn = 4 OR consol_ant IS NULL OR consol = consol_ant OR passa OR neutra_ant) AS troca_ok,
                    {ltm_sum}
             FROM ranked WHERE rn <= 4 GROUP BY cd_cvm
         ),
         tri AS (
-            SELECT l.cd_cvm, l.dt_fim, l.consol, l.tpl, 'LTM' AS base, {", ".join(f"l.{c}" for c in FLOW)}
+            SELECT l.cd_cvm, l.dt_fim, l.consol, l.tpl, 'LTM' AS base, l.visoes, {", ".join(f"l.{c}" for c in FLOW)}
             FROM last4 l
-            WHERE l.n = 4 AND l.visoes = 1 AND date_diff('day', l.primeiro, l.dt_fim) BETWEEN 260 AND 285
+            WHERE l.n = 4 AND (l.visoes = 1 OR l.troca_ok) AND date_diff('day', l.primeiro, l.dt_fim) BETWEEN 260 AND 285
         ),
         anual AS (
-            SELECT cd_cvm, dt_fim, consol, tpl, 'Exercício' AS base, {", ".join(FLOW)}
+            SELECT cd_cvm, dt_fim, consol, tpl, 'Exercício' AS base, 1 AS visoes, {", ".join(FLOW)}
             FROM fin_anual WHERE meses = 12
             QUALIFY row_number() OVER (PARTITION BY cd_cvm ORDER BY dt_fim DESC) = 1
         ),

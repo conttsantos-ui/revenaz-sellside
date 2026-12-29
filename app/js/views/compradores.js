@@ -1,6 +1,6 @@
 // Compradores: a lista de potenciais compradores de cada mandato, com sugestões tiradas das bases do terminal
 // (companhias abertas do setor, empresas fechadas da mesma atividade, gestoras de fundos e quem notificou operações ao CADE).
-import { h, set, C, Table, toggle, empty, debounce, toast } from '../ui.js';
+import { h, set, C, Table, toggle, empty, debounce, toast, audMark } from '../ui.js';
 import * as F from '../fmt.js';
 import * as S from '../store.js';
 import { exportButtons, storageNote } from '../caps.js';
@@ -140,7 +140,7 @@ export async function mount(el, ctx) {
       r.atos ? `requerente em ${F.plural(r.atos, 'ato de concentração', 'atos de concentração')} no CADE` : null,
       r.folego ? `fôlego de ${F.brlMil(r.folego)} a ${ALAVANCAGEM}x` : null].filter(Boolean).join('; ');
     table = new Table({ rows, sort: { id: 'folego', dir: -1 }, label: 'Companhias abertas sugeridas', onOpen: (r) => ctx.go(`empresa-${r.e.cd}`), columns: [
-      C.text('nome', 'Companhia', (r) => r.e.nome, { width: 250, cell: (r) => [h('a', { href: `#empresa-${r.e.cd}`, title: r.e.razao }, r.e.nome), ' ', h('span', { class: 'tk' }, r.e.tks[0] || '')] }),
+      C.text('nome', 'Companhia', (r) => r.e.nome, { width: 250, cell: (r) => [h('a', { href: `#empresa-${r.e.cd}`, title: r.e.razao }, r.e.nome), audMark(r.e), ' ', h('span', { class: 'tk' }, r.e.tks[0] || '')] }),
       C.text('setor', 'Setor', (r) => r.e.setor || '', { width: 190 }),
       C.money('cap', 'Valor de mercado', (r) => r.e.v?.cap, { width: 112 }),
       C.money('rec', 'Receita', (r) => r.e.rec, { rep: true, width: 96 }),

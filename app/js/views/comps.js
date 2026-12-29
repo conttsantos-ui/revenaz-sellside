@@ -1,5 +1,5 @@
 // Comps: múltiplos de mercado de um conjunto de companhias, estatísticas e faixa de valor implícita para um alvo.
-import { h, set, C, Table, block, icon, popover, closePop, segmented, nextId, empty } from '../ui.js';
+import { h, set, C, Table, block, icon, popover, closePop, segmented, nextId, empty, audMark } from '../ui.js';
 import * as F from '../fmt.js';
 import * as S from '../store.js';
 import * as L from '../live.js';
@@ -118,7 +118,7 @@ export async function mount(el, ctx) {
   };
 
   const columns = [
-    C.text('nome', 'Companhia', (e) => e.nome, { width: 210, cell: (e) => [h('a', { href: `#empresa-${e.cd}`, title: e.razao }, e.nome), e.cd === st.alvo.cd ? h('span', { class: 'chip', style: { marginLeft: '6px' } }, 'alvo') : null] }),
+    C.text('nome', 'Companhia', (e) => e.nome, { width: 210, cell: (e) => [h('a', { href: `#empresa-${e.cd}`, title: e.razao }, e.nome), audMark(e), e.cd === st.alvo.cd ? h('span', { class: 'chip', style: { marginLeft: '6px' } }, 'alvo') : null] }),
     C.text('tk', 'Código', (e) => (e.v?.recipe?.[0]?.[0]) || e.tks[0] || '', { width: 66, cls: () => 'tk' }),
     { id: 'px', label: 'Cotação (R$)', align: 'r', width: 84, kind: 'num', rep: true, get: (e) => { const tk = (e.v?.recipe?.[0]?.[0]) || e.tks[0]; return tk ? S.quote(e, tk)?.px ?? null : null; },
       cell: (e, td) => { td.style.padding = '0'; return priceCell(e); } },
@@ -159,7 +159,7 @@ export async function mount(el, ctx) {
   /* ---------------------------------------------------------------- alvo e faixa de valor */
 
   function fillFrom(e) {
-    Object.assign(st.alvo, { nome: e.nome, cd: e.cd, rec: e.rec, ebitda: e.tpl === 'g' ? e.ebitda : null, ebit: e.tpl === 'g' ? e.ebit : null, llc: e.llc ?? e.ll, plc: e.plc,
+    Object.assign(st.alvo, { nome: e.nome, cd: e.cd, rec: e.rec, ebitda: e.tpl === 'g' ? e.ebitda : null, ebit: e.tpl === 'g' ? e.ebit : null, llc: e.llc, plc: e.plc,
       dl: e.tpl === 'g' && F.ok(e.dl) ? e.dl + (e.mino || 0) : null });
     draw();
   }

@@ -28,7 +28,7 @@ from pathlib import Path
 
 import duckdb
 
-from . import config, fin, mercado
+from . import auditoria, config, fin, mercado
 from .fundos import CAPITAL_SUSPEITO
 from .util import log
 
@@ -134,11 +134,14 @@ def export_empresas(con) -> dict:
                receita_ltm_ant AS rec_ant, ebitda_ltm_ant AS ebitda_ant, lucro_ltm_ant AS ll_ant,
                empregados AS emp, free_float AS ff,
                acoes_total AS acoes, acoes_tesouraria AS tes, on_total AS q_on, pn_total AS q_pn,
+               acoes_estado AS q_est, acoes_fonte AS q_fonte, acoes_alt AS q_alt, acoes_fator AS q_k, acoes_t0 AS q_t0,
                year(dt_ult_exercicio) AS fy, exercicios AS nfy,
-               year(dt_registro) AS reg, year(dt_cancelamento) AS canc
+               year(dt_registro) AS reg, year(dt_cancelamento) AS canc,
+               {aud} AS aud
         FROM empresa
         ORDER BY receita DESC NULLS LAST, nome
-    """, decimals={"ff": 1})
+    """.format(aud="(SELECT count(*) FROM auditoria a WHERE a.cd_cvm = empresa.cd_cvm AND a.nivel = 'atencao')"
+               if has(con, "auditoria") else "NULL"), decimals={"ff": 1, "q_k": 6})
     priced = _add_quotes(con, data)
     size = dump("empresas.json", data)
     log(f"export: empresas.json — {len(data['rows']):,} companhias ({priced:,} com valor de mercado), {size / 1e3:.0f} KB")
@@ -146,19 +149,26 @@ def export_empresas(con) -> dict:
 
 
 def _add_quotes(con, data: dict) -> int:
-    """Acrescenta a cada companhia as cotações (``cot``) e a receita do valor de mercado (``capr``, ``capx``).
+    """Acrescenta a cada companhia as cotações (``cot``), a composição da unit (``un``) e a receita do valor de mercado.
 
-    ``cot``  = [[código, classe, cotação, data, fundos], ...]
-    ``capr`` = [[código, multiplicador], ...]: valor de mercado em reais = Σ cotação × multiplicador
+    ``cot``  = [[código, classe, cotação, data, fundos, base], ...]; ``base`` = 1 quando a cotação é anterior a um
+               grupamento ou desdobramento que a contagem de ações já reflete (ver ``acoes.price_basis``)
+    ``un``   = [ordinárias, preferenciais] de cada unit, quando a companhia tem unit
+    ``capr`` = [[código, multiplicador], ...]: quantas ações de hoje cada cotação multiplica
     ``capx`` = 1 quando a receita é uma aproximação (ver ``mercado.cap_recipe``)
+
+    Valor de mercado em reais = Σ cotação × multiplicador × (``q_k`` se a cotação é da base antiga, senão 1):
+    cotação anterior ao evento multiplica a contagem anterior, nunca a nova. Quem aplica o fator é quem tem a
+    cotação na mão (``store.valuation`` na página), porque cotação do dia e cotação digitada já vêm na base nova.
     """
-    data["cols"] += ["cot", "capr", "capx"]
+    data["cols"] += ["cot", "un", "capr", "capx"]
     quotes: dict[int, list] = defaultdict(list)
     units: dict[int, tuple[int, int]] = {}
+    old_basis = auditoria.price_bases(con)
     if has(con, "cotacao"):
         for cd, tk, cl, px, d, nf in con.execute(
                 "SELECT cd_cvm, ticker, classe, preco, dt, fundos FROM cotacao ORDER BY cd_cvm, fundos DESC, ticker").fetchall():
-            quotes[cd].append([tk, cl, round(px, 4), d.isoformat(), nf])
+            quotes[cd].append([tk, cl, round(px, 4), d.isoformat(), nf, 1 if tk in old_basis else 0])
         units = {cd: (a, b) for cd, a, b in con.execute("SELECT cd_cvm, n_on, n_pn FROM unit").fetchall()}
     last = max((q[3] for qs in quotes.values() for q in qs), default=None)
     col = {c: i for i, c in enumerate(data["cols"])}
@@ -169,9 +179,10 @@ def _add_quotes(con, data: dict) -> int:
         recipe = None
         if q:
             recipe = mercado.cap_recipe(row[col["q_on"]], row[col["q_pn"]], row[col["acoes"]], row[col["tes"]],
-                                        {t: (cl, nf, d == last) for t, cl, _, d, nf in q}, units.get(cd))
+                                        {t: (cl, nf, d == last) for t, cl, _, d, nf, _ in q}, units.get(cd))
         priced += recipe is not None
-        row += [q, [[t, round(m)] for t, m in recipe[0]] if recipe else None,
+        row += [q, list(units[cd]) if cd in units else None,
+                [[t, round(m)] for t, m in recipe[0]] if recipe else None,
                 (1 if recipe[1] else 0) if recipe else None]
     return priced
 
@@ -276,13 +287,24 @@ def export_packs(con) -> dict:
                 "motivo_cancelamento", "situacao_emissor", "auditor", "atividade", "site", "mes_exercicio",
                 "dri_nome", "dri_email", "segmento", "empregados", "free_float", "acionistas_pf", "acionistas_pj",
                 "acionistas_inst", "dt_acoes", "on_total", "pn_total", "acoes_total", "acoes_tesouraria",
+                "acoes_fonte", "acoes_estado", "acoes_alt", "acoes_alt_dt", "acoes_eps", "acoes_fator", "acoes_t0",
                 "base", "dt_base", "consol", "tpl", "fre_dt", "fre_link"]
+    checks: dict[int, list] = defaultdict(list)
+    if has(con, "auditoria"):
+        order = {k: i for i, k in enumerate(auditoria.ITEMS)}
+        for cd, item, nivel, texto in con.execute("SELECT cd_cvm, item, nivel, texto FROM auditoria").fetchall():
+            checks[cd].append([item, nivel, texto])
+        for items in checks.values():
+            items.sort(key=lambda x: order.get(x[0], 99))
     details: dict[int, dict] = {}
     for row in con.execute(f"SELECT cd_cvm, {', '.join(cad_cols)} FROM empresa").fetchall():
         cd = row[0]
-        cad = {c: _clean(v, 1) if c == "free_float" else _clean(v) for c, v in zip(cad_cols, row[1:]) if v is not None}
+        places = {"free_float": 1, "acoes_fator": 6}
+        cad = {c: _clean(v, places[c]) if c in places else _clean(v) for c, v in zip(cad_cols, row[1:]) if v is not None}
         cad["tickers"] = tickers.get(cd, [])
         cad["docs"] = docs.get(cd, {})
+        if cd in checks:
+            cad["aud"] = checks[cd]
         d = {"cd": cd, "cad": cad}
         if cd in anual:
             d["anual"] = _series(anual[cd], 2, metrics)
@@ -349,6 +371,16 @@ def _market_details(con) -> tuple[dict, dict]:
 
     units = {cd: a + b for cd, a, b in con.execute("SELECT cd_cvm, n_on, n_pn FROM unit").fetchall()}
     shares = dict(con.execute("SELECT cd_cvm, acoes_total FROM empresa WHERE acoes_total > 0").fetchall())
+    # Carteira anterior a um grupamento ou desdobramento: a participação se mede sobre a contagem da mesma base.
+    old_basis = auditoria.price_bases(con)
+    if old_basis:
+        quoted: dict[int, list] = defaultdict(list)
+        for cd, tk in con.execute("SELECT cd_cvm, ticker FROM cotacao").fetchall():
+            quoted[cd].append(tk)
+        for cd, k in con.execute(
+                "SELECT cd_cvm, acoes_fator FROM empresa WHERE acoes_fator IS NOT NULL AND acoes_total > 0").fetchall():
+            if quoted[cd] and all(t in old_basis for t in quoted[cd]):
+                shares[cd] *= k
     rows = defaultdict(list)
     for row in con.execute("""
         SELECT cd_cvm, ticker, cnpj, fundo, coalesce(gestor, 'Gestor não informado'), coalesce(cnpj_gestor, gestor, ''), qt, vl, dt
@@ -500,7 +532,7 @@ def export_ofertas(con) -> dict:
 
 SECTIONS = {"empresas": export_empresas, "pacotes": export_packs, "eventos": export_eventos,
             "fundos": export_fundos, "ofertas": export_ofertas}
-OPTIONAL = ("deals", "privadas", "bndes", "macro", "entidades")
+OPTIONAL = ("deals", "privadas", "bndes", "macro", "entidades", "auditoria")
 
 
 def run(con: duckdb.DuckDBPyConnection, only: list[str] | None = None) -> None:

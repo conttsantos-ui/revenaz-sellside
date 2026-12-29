@@ -598,6 +598,19 @@ export function empty(titleText, text) {
   return h('div', { class: 'empty' }, h('b', null, titleText), text);
 }
 
+/** Situação de uma conferência dos números: ponto e palavra, nunca só a cor. */
+export const NIVEL = { ok: 'em ordem', nota: 'nota', atencao: 'atenção' };
+export function nivel(n) {
+  return h('span', { class: 'lv ' + n }, h('span', { class: 'qdot' + (n === 'ok' ? ' on' : n === 'atencao' ? ' warn' : '') }), NIVEL[n] || n);
+}
+
+/** Ao lado do nome, nas listas: a companhia tem ponto de atenção na conferência dos números. Leva às conferências da ficha. */
+export function audMark(e) {
+  if (!e || !e.aud) return null;
+  const txt = `${e.aud === 1 ? 'Um ponto' : `${e.aud} pontos`} de atenção na conferência dos números desta companhia`;
+  return h('a', { class: 'audm', href: `#empresa-${e.cd}-conferencias`, title: txt, 'aria-label': txt }, icon('warn', 12));
+}
+
 export function note(text) {
   return h('div', { class: 'note' }, icon('warn', 14), h('div', null, text));
 }

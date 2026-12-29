@@ -1,6 +1,6 @@
 // Acesso aos arquivos estáticos de app/data. Tudo é carregado sob demanda e fica em memória.
 import { norm, digits, ok, title } from './fmt.js';
-import { classOf, capRecipe } from './valor.js';
+import { classOf, capRecipe, basisFactor } from './valor.js';
 
 const cache = new Map();
 
@@ -120,11 +120,26 @@ export function dayChange(ticker) {
 }
 
 /**
+ * Quando a quantidade de ações já reflete um grupamento ou desdobramento (`q_k` = ações de antes ÷ ações de agora),
+ * a cotação precisa ser da mesma base. A de fim de mês da CVM vem marcada pelo pipeline (cot[5] = 1: anterior ao
+ * evento); a do dia e a digitada são comparadas com ela. Devolve o que multiplica as ações de hoje para a cotação
+ * em uso: `q_k` se ela é da base antiga, 1 se já é da nova.
+ */
+function basis(e, ticker, q) {
+  if (!ok(e.q_k) || e.q_k === 1 || !e.cot) return 1;
+  const c = e.cot.find((x) => x[0] === ticker);
+  if (!c || !c[5]) return 1;
+  return q.src === 'cvm' ? e.q_k : basisFactor(q.px, c[2], e.q_k);
+}
+
+/**
  * Valor de mercado, valor da firma e múltiplos (valores em R$ mil).
  * Valor de mercado = Σ cotação × ações da classe, sem as ações em tesouraria; a receita (que código avalia que
  * quantidade) é montada aqui com as cotações disponíveis no momento — digitada, do dia ou de fim de mês — pela
- * mesma regra do pipeline (valor.js, capRecipe). Valor da firma = valor de mercado + dívida líquida + participação
- * de não controladores; não se aplica a bancos e seguradoras.
+ * mesma regra do pipeline (valor.js, capRecipe). Cotação anterior a um grupamento ou desdobramento multiplica a
+ * quantidade anterior, nunca a nova (`pre` lista os códigos nessa situação). Valor da firma = valor de mercado +
+ * dívida líquida + participação de não controladores; não se aplica a bancos e seguradoras. P/L usa o lucro dos
+ * controladores e fica em branco quando a companhia não o informa e tem não controladores relevantes.
  */
 export function valuation(e) {
   if (!e.tks.length) return null;
@@ -144,6 +159,7 @@ export function valuation(e) {
   if (e.capr && (!r || r.approx) && e.capr.every(([tk]) => used.has(tk))) r = { recipe: e.capr, approx: !!e.capx };
   if (!r) return null;
   let cap = 0, dt = null, t = null, manual = false, nLive = 0;
+  const recipe = [], pre = [];
   for (const [tk, mult] of r.recipe) {
     const q = used.get(tk);
     if (!q) return null;
@@ -152,14 +168,17 @@ export function valuation(e) {
       if (!dt || q.dt < dt) dt = q.dt;
       if (q.src === 'live') { nLive++; if (t == null || q.t < t) t = q.t; }
     }
-    cap += q.px * mult;
+    const k = basis(e, tk, q);
+    if (k !== 1) pre.push(tk);
+    recipe.push([tk, mult * k]);
+    cap += q.px * mult * k;
   }
   cap /= 1e3;
-  const src = manual ? 'manual' : nLive === r.recipe.length ? 'live' : nLive ? 'misto' : 'cvm';
+  const src = manual ? 'manual' : nLive === recipe.length ? 'live' : nLive ? 'misto' : 'cvm';
   const ev = e.tpl === 'g' && ok(e.dl) ? cap + e.dl + (e.mino || 0) : null;
   const over = (a, b) => (a != null && ok(b) && b > 0 ? a / b : null);
   return {
-    cap, ev, dt, t: src === 'live' ? t : null, manual, src, approx: r.approx, recipe: r.recipe,
+    cap, ev, dt, t: src === 'live' ? t : null, manual, src, approx: r.approx, recipe, pre,
     evrec: over(ev, e.rec), evebitda: over(ev, e.ebitda), evebit: over(ev, e.ebit),
     pl: over(cap, e.llc), pvp: over(cap, e.plc),
   };

@@ -1,18 +1,23 @@
 // Fontes e método: de onde vem cada número, como é calculado e o que o terminal não cobre.
-import { h, set, block, facts, copyText, matrixToTSV } from '../ui.js';
+import { h, set, block, facts, copyText, matrixToTSV, segmented, nivel, NIVEL } from '../ui.js';
 import * as F from '../fmt.js';
 import * as S from '../store.js';
 import * as L from '../live.js';
 import { classOf, sheetTemplate } from '../valor.js';
 
 const METODO = [
-  ['Demonstrações', 'DFP (anual) e ITR (trimestral) da CVM desde 2010, consolidado quando existe. O quarto trimestre é o exercício menos os nove meses; os últimos doze meses somam os quatro trimestres mais recentes e, na falta deles, valem os do último exercício.'],
+  ['Demonstrações', 'DFP (anual) e ITR (trimestral) da CVM desde 2010, consolidado quando existe. O quarto trimestre é o exercício menos os nove meses; os últimos doze meses somam os quatro trimestres mais recentes e, na falta deles, valem os do último exercício. Quando a companhia passa a apresentar consolidado (ou deixa de apresentar) sem mudar de tamanho, os doze meses somam as duas visões e a ficha avisa; sem essa prova, vale o último exercício.'],
+  ['Escala das entregas', 'Cada entrega declara se os valores estão em reais ou em milhares, e algumas declaram errado. Como toda entrega repete o ativo total do exercício anterior, o terminal compara esse comparativo com o que a entrega anterior informou: diferença de mil vezes denuncia a escala errada, e a entrega é corrigida. O capital social do formulário de referência, que vem sempre em reais, serve de âncora. Correções só de mil vezes, só quando aproximam a entrega das vizinhas, e listadas companhia a companhia no quadro de qualidade.'],
+  ['Quantidade de ações', 'Duas fontes oficiais: o capital social do formulário de referência e a composição do capital que acompanha cada balanço. Quando coincidem, valem. Quando divergem, o terminal procura a explicação nos próprios dados: ações em tesouraria já descontadas ou canceladas, aumento de capital aprovado depois do balanço, grupamento ou desdobramento. O lucro por ação do balanço decide qual das duas está certa. Sem explicação, a ficha traz o ponto de atenção e as duas quantidades.'],
+  ['Lucro por ação', 'Conferência de cada companhia: o lucro por ação básico do balanço, vezes as ações fora da tesouraria, tem de reproduzir o lucro dos controladores do mesmo período, dentro do arredondamento do próprio lucro por ação. Quando não reproduz, a ficha diz por quê: quantidade que mudou no período (a companhia usa a média), evento posterior ao balanço ou critério próprio da companhia.'],
+  ['Grupamentos e desdobramentos', 'Cotação e quantidade de ações precisam estar na mesma base. Se a quantidade já reflete o evento e a cotação de fim de mês ainda é anterior, ela multiplica a quantidade de antes. A cotação do dia e a digitada são comparadas com a de fim de mês: a que estiver mais perto do salto esperado é tratada como nova.'],
+  ['Lucro dos controladores', 'Linha da demonstração do resultado. Desde 2021, cerca de um quarto das entregas consolidadas traz essa linha zerada, sem a divisão entre controladores e não controladores. Nesses casos o terminal não assume zero: usa o lucro líquido total se os não controladores têm até 2% do patrimônio (e avisa), e deixa P/L e retorno sobre o patrimônio em branco se têm mais.'],
   ['EBITDA', 'Resultado antes do resultado financeiro e dos tributos (conta 3.05) mais depreciação e amortização (demonstração do valor adicionado, linha 7.04.01; na falta, o fluxo de caixa). Sem ajustes por itens não recorrentes: confira nas notas da companhia antes de usar num múltiplo.'],
   ['Dívida líquida', 'Empréstimos e financiamentos de curto e longo prazo (2.01.04 e 2.02.01) menos caixa e aplicações financeiras. Arrendamentos só entram quando a companhia os apresenta dentro dessas contas.'],
   ['Cotação', 'Três origens, nesta ordem de precedência: a que você digita numa célula amarela; o último negócio do dia, quando as cotações do dia estão ligadas (ver o bloco Cotações do dia, acima); e o fechamento de fim de mês implícito nas carteiras que os fundos entregam à CVM, que é a mediana do valor de mercado dividido pela quantidade entre pelo menos três fundos que concordam em 1%. A série mensal do gráfico é sempre a da CVM e não é ajustada por proventos nem desdobramentos.'],
-  ['Valor de mercado', 'Cotação vezes ações de cada classe, sem as em tesouraria, com as quantidades do formulário de referência. A página refaz a conta a cada cotação nova, com a mesma regra do pipeline. Em companhias negociadas só por units o valor é aproximado e vem marcado.'],
+  ['Valor de mercado', 'Cotação vezes ações de cada classe, sem as em tesouraria, com a quantidade conferida entre formulário de referência e balanço (ver Quantidade de ações). A página refaz a conta a cada cotação nova, com a mesma regra do pipeline. Em companhias negociadas só por units o valor é aproximado e vem marcado.'],
   ['Valor da firma', 'Valor de mercado mais dívida líquida mais participação de não controladores. Não se calcula para bancos e seguradoras.'],
-  ['Múltiplos', 'EV/Receita, EV/EBITDA e EV/EBIT sobre os últimos doze meses; P/L sobre o lucro atribuído aos controladores; P/VP sobre o patrimônio dos controladores. Negativos aparecem como "n.s." e ficam fora de medianas e quartis.'],
+  ['Múltiplos', 'EV/Receita, EV/EBITDA e EV/EBIT sobre os últimos doze meses; P/L sobre o lucro atribuído aos controladores (em branco quando a companhia não o informa e tem não controladores relevantes); P/VP sobre o patrimônio dos controladores. Negativos aparecem como "n.s." e ficam fora de medianas e quartis.'],
   ['Temas dos anúncios', 'Aquisição, alienação, fusão, controle, OPA e os demais temas vêm de regras de texto aplicadas ao assunto do documento. Servem para filtrar; o documento original está a um clique.'],
   ['Setores', 'Companhias abertas seguem o setor de atividade do cadastro da CVM, com nomes abreviados. Empresas fechadas seguem a CNAE principal da Receita.'],
   ['Fundos detentores', 'Posições em ações declaradas pelos fundos brasileiros nas carteiras mensais. A CVM libera cada carteira com defasagem, e fundos estrangeiros não aparecem.'],
@@ -64,12 +69,86 @@ function liveBlock(idx, ctx) {
   return el;
 }
 
+/* O que cada conferência verifica, em uma frase (a ordem e os nomes vêm de auditoria.json). */
+const CONFERE = {
+  acoes: 'Formulário de referência e composição do capital do último balanço dão a mesma quantidade? Se não, os dados explicam a diferença?',
+  lpa: 'O lucro por ação do balanço, vezes as ações fora da tesouraria, reproduz o lucro dos controladores do período?',
+  lucro: 'A demonstração do resultado informa a parte do lucro que cabe aos controladores, base do P/L e do retorno sobre o patrimônio?',
+  ebitda: 'Há depreciação e amortização nas demonstrações para somar ao resultado operacional?',
+  escala: 'O ativo do exercício anterior que cada entrega repete bate com o que a entrega anterior informou, sem diferença de mil vezes?',
+  balanco: 'Ativo igual a passivo mais patrimônio líquido, e os grupos somam o total, em todas as entregas dos últimos seis anos?',
+  resultado: 'Os subtotais da demonstração do resultado somam, do resultado bruto ao lucro líquido?',
+  prazo: 'O trimestre mais recente foi entregue, e os últimos doze meses fecham com quatro trimestres seguidos?',
+  cotacao: 'A cotação é do último fechamento e está na mesma base da quantidade de ações?',
+};
+
+/** Quadro das conferências automáticas: resumo por conferência nas listadas e a lista do que não está em ordem. */
+async function qualityBlock(idx) {
+  let a;
+  try { a = await S.load('auditoria'); } catch { return null; }
+  const items = Object.entries(a.itens);
+  const tot = { ok: 0, nota: 0, atencao: 0 };
+  for (const [, it] of items) for (const k of Object.keys(tot)) tot[k] += it.listadas[k] || 0;
+  const n = (x) => (x ? F.int(x) : F.DASH);
+  const resumo = h('table', { class: 't wrap aud' },
+    h('thead', null, h('tr', null, h('th', { scope: 'col', style: { width: '190px' } }, 'Conferência'), h('th', { scope: 'col' }, 'O que confere'),
+      ['Em ordem', 'Nota', 'Atenção'].map((x) => h('th', { class: 'num', scope: 'col', style: { width: '84px' } }, x)))),
+    h('tbody', null, items.map(([id, it]) => h('tr', null,
+      h('td', { class: 'k' }, it.rotulo), h('td', { class: 'x' }, CONFERE[id] || ''),
+      h('td', { class: 'num calc' }, n(it.listadas.ok)), h('td', { class: 'num calc' }, n(it.listadas.nota)), h('td', { class: 'num calc' }, n(it.listadas.atencao)))),
+    h('tr', { class: 'tot' }, h('td', { class: 'k', colspan: 2 }, `Total nas ${F.int(a.companhias.listadas)} companhias com ações negociadas`),
+      h('td', { class: 'num calc' }, n(tot.ok)), h('td', { class: 'num calc' }, n(tot.nota)), h('td', { class: 'num calc' }, n(tot.atencao)))));
+
+  // Lista do que não está em ordem (listadas; das demais, só os pontos de atenção).
+  const col = Object.fromEntries(a.cols.map((c, i) => [c, i]));
+  const rows = a.rows.map((r) => ({ e: idx.byCd.get(r[col.cd]), item: r[col.item], lv: r[col.nivel], texto: r[col.texto] })).filter((r) => r.e);
+  const rank = (r) => (r.lv === 'atencao' ? 0 : 2) + (r.e.tks.length ? 0 : 1);   // atenção antes de nota; com ações negociadas antes das demais
+  rows.forEach((r, i) => { r.i = i; });
+  rows.sort((x, y) => rank(x) - rank(y) || x.i - y.i);
+  const st = { lv: 'atencao', item: '' };
+  const list = h('div');
+  const count = h('span', { class: 'count' });
+  const sel = h('select', { class: 'btn', 'aria-label': 'Conferência', onchange: () => { st.item = sel.value; draw(); } },
+    h('option', { value: '' }, 'Todas as conferências'), items.map(([id, it]) => h('option', { value: id }, it.rotulo)));
+  const draw = () => {
+    const out = rows.filter((r) => (st.lv === 'tudo' || r.lv === st.lv) && (!st.item || r.item === st.item));
+    count.textContent = F.plural(out.length, 'apontamento', 'apontamentos');
+    set(list, out.length ? h('table', { class: 't wrap aud' },
+      h('thead', null, h('tr', null, h('th', { scope: 'col', style: { width: '230px' } }, 'Companhia'), h('th', { scope: 'col', style: { width: '170px' } }, 'Conferência'),
+        h('th', { scope: 'col', style: { width: '96px' } }, 'Situação'), h('th', { scope: 'col' }, 'O que o terminal verificou'))),
+      h('tbody', null, out.map((r) => h('tr', null,
+        h('td', { class: 'k' }, h('a', { href: `#empresa-${r.e.cd}-conferencias`, title: r.e.razao }, r.e.nome), r.e.tks[0] ? [' ', h('span', { class: 'tk' }, r.e.tks[0])] : null),
+        h('td', null, a.itens[r.item]?.rotulo || r.item), h('td', { class: 's' }, nivel(r.lv)), h('td', { class: 'x' }, r.texto)))))
+      : h('div', { class: 'empty' }, h('b', null, 'Nenhum apontamento com este filtro.'), 'Troque a situação ou a conferência acima.'));
+  };
+  draw();
+  const esc = a.entregas;
+  const el = block({ title: 'Qualidade dos números', unit: `${F.int(tot.ok + tot.nota + tot.atencao)} conferências nas companhias com ações negociadas`, flush: true, scrollX: true,
+    body: [
+      h('p', { class: 'about', style: { padding: '10px 12px 12px', maxWidth: '96ch' } },
+        'A cada atualização da base o terminal confere os números de cada companhia contra as próprias entregas dela à CVM. ',
+        `${NIVEL.ok[0].toUpperCase()}${NIVEL.ok.slice(1)}: a conferência fechou. Nota: há uma particularidade explicada, que não muda o número. Atenção: os dados não fecham e o número pede conferência na fonte antes de ir para um material. `,
+        esc && esc.total ? `Das ${F.int(esc.total)} entregas de demonstrações lidas, ${F.int(esc.escala_corrigida)} declaravam a escala errada e foram corrigidas.` : ''),
+      resumo,
+      h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '8px', alignItems: 'center', padding: '10px 12px', borderBottom: '1px solid var(--grid)' } },
+        h('b', { style: { fontSize: '12px', marginRight: '4px' } }, 'O que não está em ordem'),
+        segmented([['atencao', 'Atenção'], ['nota', 'Notas'], ['tudo', 'Tudo']], st.lv, (v) => { st.lv = v; draw(); }, 'Situação'), sel, h('span', { style: { flex: '1 1 auto' } }), count),
+      list],
+    foot: 'Fonte: cálculo do terminal sobre DFP, ITR e formulário de referência (CVM). A lista traz as companhias com ações negociadas e, das demais, só os pontos de atenção. A ficha de cada companhia tem a aba Conferências, com todas as verificações dela.' });
+  el.id = 'fontes-qualidade';
+  return el;
+}
+
 export async function mount(el, ctx, route) {
   const [meta, idx] = await Promise.all([S.meta(), S.companies()]);
   const c = meta.contagens, cob = meta.cobertura;
   const live = liveBlock(idx, ctx);
+  const quality = c.auditoria != null ? await qualityBlock(idx) : null;
   const scroll = h('div', { class: 'scroll' });
-  const jump = (r) => { if (r?.sub === 'cotacoes') requestAnimationFrame(() => live.scrollIntoView({ block: 'start' })); };
+  const jump = (r) => {
+    const target = r?.sub === 'cotacoes' ? live : r?.sub === 'qualidade' ? quality : null;
+    if (target) requestAnimationFrame(() => target.scrollIntoView({ block: 'start' }));
+  };
   const fontes = h('table', { class: 't wrap' },
     h('thead', null, h('tr', null, h('th', { style: { width: '230px' } }, 'Fonte'), h('th', null, 'O que alimenta'), h('th', { style: { width: '120px' } }, 'Endereço'))),
     h('tbody', null, meta.fontes.map((f) => { const url = S.https(f.url); return h('tr', null,
@@ -96,6 +175,7 @@ export async function mount(el, ctx, route) {
           ['Financiamentos do BNDES', c.bndes ? `${F.int(c.bndes)}${cob.bndes ? ` até ${F.date(cob.bndes)}` : ''}` : null],
           ['Séries macroeconômicas', c.macro ? `${F.int(c.macro)}${cob.cambio ? `, câmbio de ${F.date(cob.cambio)}` : ''}` : null],
         ]) })),
+      quality,
       live,
       block({ title: 'Como os números são calculados', body: h('dl', { class: 'facts', style: { gridTemplateColumns: '170px minmax(0, 76ch)', rowGap: '10px' } },
         METODO.map(([k, v]) => [h('dt', null, k), h('dd', { style: { whiteSpace: 'normal', lineHeight: 1.5 } }, v)])) }),

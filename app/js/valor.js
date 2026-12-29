@@ -64,6 +64,18 @@ export function capRecipe(on, pn, total, treasury, quotes, unit) {
 const SP_OFFSET_MS = 3 * 3600e3; // a planilha modelo fica no fuso de São Paulo (UTC−3, sem horário de verão)
 
 /** Data e hora do Google Sheets como número de série (dias desde 30/12/1899, no fuso da planilha) → milissegundos UTC. */
+/**
+ * Depois de um grupamento ou desdobramento, de que base é uma cotação? `ref` é uma cotação que se sabe anterior ao
+ * evento e `factor` = ações de antes ÷ ações de agora (10 num grupamento de 10 para 1). A cotação nova vale perto de
+ * `ref × factor`; a antiga, perto de `ref`. Devolve o que multiplica as ações de hoje para casar com `px`:
+ * `factor` se a cotação ainda é da base antiga, 1 se já é da nova. Mesma conta de pipeline/acoes.py (basis_factor).
+ */
+export function basisFactor(px, ref, factor) {
+  if (!(px > 0) || !(ref > 0) || !(factor > 0) || factor === 1) return 1;
+  const step = Math.log(px / ref), jump = Math.log(factor);
+  return Math.abs(step - jump) < Math.abs(step) ? 1 : factor;
+}
+
 export function serialToMs(serial) {
   return Math.round((serial - 25569) * 86400e3) + SP_OFFSET_MS;
 }

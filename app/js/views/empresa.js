@@ -1,5 +1,5 @@
 // Ficha da companhia: resumo, demonstrações, acionistas, administração, grupo, eventos e pares.
-import { h, set, C, Table, block, vizBlock, miniTable, sheet, facts, extLink, icon, segmented, toggle, note, empty } from '../ui.js';
+import { h, set, C, Table, block, vizBlock, miniTable, sheet, facts, extLink, icon, segmented, toggle, note, empty, nivel } from '../ui.js';
 import * as F from '../fmt.js';
 import * as S from '../store.js';
 import * as L from '../live.js';
@@ -10,7 +10,9 @@ import { addBuyerButton } from '../mandatos.js';
 import { dealsTable } from '../deals.js';
 
 const SUBS = [['resumo', 'Resumo'], ['demonstracoes', 'Demonstrações'], ['acionistas', 'Acionistas'], ['administracao', 'Administração'],
-  ['grupo', 'Grupo'], ['eventos', 'Eventos'], ['pares', 'Pares']];
+  ['grupo', 'Grupo'], ['eventos', 'Eventos'], ['pares', 'Pares'], ['conferencias', 'Conferências']];
+const AUD_LABEL = { acoes: 'Quantidade de ações', lpa: 'Lucro por ação', lucro: 'Lucro dos controladores', ebitda: 'EBITDA', escala: 'Escala e período das entregas',
+  balanco: 'Balanço fecha', resultado: 'Resultado soma', prazo: 'Demonstrações em dia', cotacao: 'Cotação' };
 const MNA = new Set(['aquisicao', 'alienacao', 'fusao', 'controle', 'opa', 'fechamento', 'parceria', 'cade', 'participacao', 'compra_participacao', 'venda_participacao']);
 export const isMna = (classe, tags) => classe === 'LAUDO' || classe === 'ACORDO' || classe === 'OPA' || classe === 'PART' || (tags || []).some((t) => MNA.has(t));
 
@@ -190,13 +192,24 @@ export async function mount(el, ctx, route) {
       cad.segmento ? h('span', null, cad.segmento) : null,
       sit));
 
-  const drawSubs = () => set(subtabs, SUBS.map(([id, label]) => h('button', { class: 'subtab', type: 'button', role: 'tab', 'aria-selected': String(st.sub === id),
-    onclick: () => ctx.go(id === 'resumo' ? route.key : `${route.key}-${id}`) }, label)));
+  // Conferências automáticas desta companhia: [item, nível, frase], na ordem do pipeline (pipeline/auditoria.py).
+  const aud = cad.aud || [];
+  const audN = { ok: 0, nota: 0, atencao: 0 };
+  for (const a of aud) audN[a[1]] = (audN[a[1]] || 0) + 1;
+  const audOf = (item) => aud.find((a) => a[0] === item) || null;
+
+  const drawSubs = () => set(subtabs, SUBS.filter(([id]) => id !== 'conferencias' || aud.length).map(([id, label]) => h('button', {
+    class: 'subtab', type: 'button', role: 'tab', 'aria-selected': String(st.sub === id),
+    onclick: () => ctx.go(id === 'resumo' ? route.key : `${route.key}-${id}`) }, label,
+  id === 'conferencias' && audN.atencao ? h('span', { class: 'chip warn', style: { marginLeft: '6px' }, title: `${F.plural(audN.atencao, 'ponto', 'pontos')} de atenção` }, String(audN.atencao)) : null)));
 
   /* ---------------------------------------------------------------- resumo */
 
   const baseTxt = e.base === 'LTM' ? `últimos doze meses até ${F.mon(e.dt)}` : e.dt ? `exercício de ${F.fy(e.dt)}` : 'sem demonstrações';
   const kpi = (label, value, cls, sub) => h('div', { class: 'kpi' }, h('div', { class: 'l' }, label), h('div', { class: 'v ' + cls }, value), h('div', { class: 'd' }, sub || '\u00a0'));
+
+  // Lucro dos controladores não informado e não controladores relevantes: P/L e ROE ficam em branco (ver auditoria, item lucro).
+  const semLlc = F.ok(e.ll) && !F.ok(e.llc);
 
   function kpis() {
     const v = e.v;
@@ -207,7 +220,7 @@ export async function mount(el, ctx, route) {
         kpi('Valor da firma', v && v.ev != null ? F.brlMil(v.ev) : F.DASH, 'calc', v && v.evebitda != null ? `${F.mult(v.evebitda)} EBITDA` : null),
         kpi('Receita líquida', F.brlMil(e.rec), 'rep', F.ok(e.g) ? `${F.delta(e.g)} em doze meses` : null),
         kpi('EBITDA', F.brlMil(e.ebitda), 'calc', F.ok(e.me) ? `margem de ${F.pct(e.me)}` : null),
-        kpi('Lucro líquido', F.brlMil(e.ll), 'rep', v && v.pl != null ? `P/L de ${F.mult(v.pl)}` : F.ok(e.ml) ? `margem de ${F.pct(e.ml)}` : null),
+        kpi('Lucro líquido', F.brlMil(e.ll), 'rep', v && v.pl != null ? `P/L de ${F.mult(v.pl)}` : semLlc ? 'P/L em branco: ver conferências' : F.ok(e.ml) ? `margem de ${F.pct(e.ml)}` : null),
         kpi('Dívida líquida', F.brlMil(e.dl), 'calc', e.alav != null ? (e.alav < 0 ? 'caixa líquido' : `${F.mult(e.alav)} EBITDA`) : null),
         kpi('ROE', F.pct(e.roe), 'calc', v && v.pvp != null ? `P/VP de ${F.mult(v.pvp)}` : null));
     } else {
@@ -328,10 +341,12 @@ export async function mount(el, ctx, route) {
     const tr = (label, value, kind, o = {}) => h('tr', { class: o.cls || null },
       h('th', { class: 'lbl', scope: 'row', colspan: o.span ? null : 3 }, label), o.span || null,
       h('td', { class: 'num ' + (F.ok(value) && value < 0 ? 'neg' : o.rep ? 'rep' : 'calc') }, kind === 'mult' ? F.mult(value) : F.money(value)));
+    const pre = new Set(v ? v.pre : []);
     const rows = lines.map(({ tk, mult }) => h('tr', null,
       h('th', { class: 'lbl', scope: 'row' }, h('span', { class: 'tk' }, tk), ' ', h('span', { class: 'muted' }, cls.get(tk) || ''),
+        pre.has(tk) ? h('span', { class: 'chip warn', style: { marginLeft: '6px' }, title: 'Cotação anterior ao grupamento ou desdobramento: multiplica a quantidade de ações de antes do evento' }, 'base anterior') : null,
         S.dayChange(tk) != null && !S.overrides.has(tk) ? h('span', { class: 'daychg ' + (S.dayChange(tk) < 0 ? 'neg' : 'calc'), title: 'Variação do dia, contra o fechamento anterior' }, F.delta(S.dayChange(tk))) : null),
-      h('td', { class: 'num calc', title: 'Ações consideradas, sem as mantidas em tesouraria' }, mult != null ? F.int(Math.round(mult)) : F.DASH),
+      h('td', { class: 'num calc', title: pre.has(tk) ? 'Ações de antes do grupamento ou desdobramento, na mesma base da cotação, sem as mantidas em tesouraria' : 'Ações consideradas, sem as mantidas em tesouraria' }, mult != null ? F.int(Math.round(mult)) : F.DASH),
       h('td', { style: { padding: 0 } }, cell(tk)),
       h('td', { class: 'num calc' }, mult != null && S.quote(e, tk) ? F.money((S.quote(e, tk).px * mult) / 1e3) : F.DASH)));
     rows.push(tr('Valor de mercado', v ? v.cap : null, 'money', { cls: 'sub' }));
@@ -355,8 +370,11 @@ export async function mount(el, ctx, route) {
             : `Cotações de fechamento de ${F.date(v.dt)} (CVM, carteiras de fundos). `;
     return block({
       title: 'Do valor de mercado ao valor da firma', unit: F.unitLabel(), flush: true, scrollX: true, body: table,
-      foot: dtq + 'Células amarelas aceitam outra cotação e recalculam tudo. Ações conforme o formulário de referência'
-        + (cad.dt_acoes ? ` de ${F.date(cad.dt_acoes)}` : '') + '; balanço de ' + F.mon(e.dt) + '.'
+      foot: dtq + 'Células amarelas aceitam outra cotação e recalculam tudo. '
+        + (audOf('acoes') ? audOf('acoes')[2] : 'Ações conforme o formulário de referência' + (cad.dt_acoes ? ` de ${F.date(cad.dt_acoes)}` : '') + '.')
+        + ' Balanço de ' + F.mon(e.dt) + '.'
+        + (pre.size ? ' A cotação marcada como base anterior é de antes do grupamento ou desdobramento e multiplica a quantidade de ações de antes do evento.' : '')
+        + (semLlc ? ' Preço / lucro em branco: a companhia não informa o lucro dos controladores e tem não controladores relevantes.' : '')
         + (v && v.approx ? ' Valor aproximado: nem todas as classes de ação têm cotação própria.' : ''),
     });
   }
@@ -413,7 +431,8 @@ export async function mount(el, ctx, route) {
     return [
       kpis(),
       h('div', { class: 'small faint', style: { padding: '5px 12px 6px', borderBottom: '1px solid var(--grid)' } },
-        `Resultado dos ${baseTxt}; balanço de ${F.date(e.dt)}. `, cad.consol === 'con' ? 'Demonstrações consolidadas.' : 'Demonstrações individuais.'),
+        `Resultado dos ${baseTxt}; balanço de ${F.date(e.dt)}. `, cad.consol === 'con' ? 'Demonstrações consolidadas.' : 'Demonstrações individuais.',
+        aud.length ? [' ', h('a', { href: `#${route.key}-conferencias`, title: 'O que o terminal conferiu nos números desta companhia' }, audLine())] : null),
       noFin ? note('Esta companhia não tem demonstrações financeiras na base da CVM desde 2010.') : null,
       pregao(),
       h('div', { class: 'cells c2' }, noFin ? null : chartHistory(), about()),
@@ -527,7 +546,7 @@ export async function mount(el, ctx, route) {
         ['Ações ordinárias', F.ok(cad.on_total) ? F.int(cad.on_total) : null], ['Ações preferenciais', cad.pn_total ? F.int(cad.pn_total) : null],
         ['Total', F.ok(cad.acoes_total) ? F.int(cad.acoes_total) : null], ['Em tesouraria', cad.acoes_tesouraria ? F.int(cad.acoes_tesouraria) : null],
         ['Em circulação', F.ok(cad.free_float) ? F.pct(cad.free_float / 100, 1) : null], ['Posição de', cad.dt_acoes ? F.date(cad.dt_acoes) : null]]),
-      foot: 'Fonte: CVM, formulário de referência (capital social) e DFP/ITR (tesouraria).',
+      foot: (audOf('acoes') ? audOf('acoes')[2] + ' ' : '') + 'Fonte: CVM, formulário de referência (capital social) e DFP/ITR (composição do capital e tesouraria).',
     });
     const hd = pack.hold;
     const funds = hd ? [
@@ -634,7 +653,30 @@ export async function mount(el, ctx, route) {
 
   /* ---------------------------------------------------------------- montagem */
 
-  const RENDER = { resumo, demonstracoes: statements, acionistas: holders, administracao: board, grupo: group, eventos: eventsTab, pares: peers };
+  /* ---------------------------------------------------------------- conferências */
+
+  const audLine = () => {
+    const parts = [`${audN.ok} de ${aud.length} conferências em ordem`];
+    if (audN.nota) parts.push(F.plural(audN.nota, 'nota', 'notas'));
+    if (audN.atencao) parts.push(`${F.plural(audN.atencao, 'ponto', 'pontos')} de atenção`);
+    return parts.join(', ') + '.';
+  };
+
+  function checks() {
+    if (!aud.length) return [empty('Sem conferências.', 'Esta base não traz as conferências automáticas. Rode o pipeline completo (make dados) para gerá-las.')];
+    const table = h('table', { class: 't wrap aud' },
+      h('thead', null, h('tr', null, h('th', { scope: 'col', style: { width: '190px' } }, 'Conferência'), h('th', { scope: 'col', style: { width: '104px' } }, 'Situação'), h('th', { scope: 'col' }, 'O que o terminal verificou'))),
+      h('tbody', null, aud.map(([item, lv, texto]) => h('tr', null,
+        h('td', { class: 'k' }, AUD_LABEL[item] || item), h('td', { class: 's' }, nivel(lv)), h('td', { class: 'x' }, texto)))));
+    return [
+      block({ title: 'Conferências dos números', unit: audLine(), flush: true, scrollX: true, body: table,
+        foot: ['Conferências automáticas do terminal sobre as entregas da companhia à CVM, refeitas a cada atualização da base. ',
+          'Nota explica uma particularidade que não muda o número; atenção pede conferência na fonte antes de usar. ',
+          h('a', { href: '#fontes-qualidade' }, 'Como cada conferência é feita e o quadro de todas as companhias')] }),
+    ];
+  }
+
+  const RENDER = { resumo, demonstracoes: statements, acionistas: holders, administracao: board, grupo: group, eventos: eventsTab, pares: peers, conferencias: checks };
   function show(sub, force) {
     const id = RENDER[sub] ? sub : 'resumo';
     if (id === st.sub && !force && body.firstChild) return;

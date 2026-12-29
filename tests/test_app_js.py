@@ -212,3 +212,40 @@ def test_valor_de_mercado_troca_de_cotacao_na_ordem_certa():
     assert digitada["src"] == "manual" and digitada["manual"] and digitada["px"] == 7 and digitada["base"] == 9
     assert digitada["cap"] == pytest.approx((11 * 1000 + 7 * 3000) * fora / 1e3)
     assert de_volta == cvm
+
+
+def test_cotacao_anterior_ao_grupamento_multiplica_a_quantidade_anterior():
+    """Grupamento de 10 para 1 já refletido na quantidade: a cotação de fim de mês ainda é da base antiga (cot[5] = 1)."""
+    got = json.loads(node(
+        "import * as S from './store.js';"
+        "const e = { tks: ['ABCD3'], tpl: 'g', q_on: 1000, q_pn: 0, acoes: 1000, tes: 0, q_k: 10, dl: 0, mino: 0, ebitda: 20, rec: 100, ebit: 10, llc: null, plc: 40,"
+        "  cot: [['ABCD3', 'ON', 2, '2026-11-30', 12, 1]] };"
+        "const snap = () => { const v = S.valuation(e); return { cap: v.cap, pre: v.pre, recipe: v.recipe, pl: v.pl, pvp: v.pvp, src: v.src }; };"
+        "const out = [snap()];"
+        "const t = Date.UTC(2026, 11, 29, 20, 0, 0);"
+        "S.live.rows = new Map([['ABCD3', { px: 21, t, d: '2026-12-29', prev: 20, volavg: 1e6 }]]); S.live.last = t; out.push(snap());"
+        "S.live.rows.set('ABCD3', { px: 2.1, t, d: '2026-12-29', prev: 2, volavg: 1e6 }); out.push(snap());"
+        "S.overrides.set('ABCD3', 19); out.push(snap());"
+        "S.overrides.clear(); S.live.rows = new Map(); S.live.last = null;"
+        "e.cot[0][5] = 0; out.push(snap());"
+        "console.log(JSON.stringify(out));"))
+    antiga, dia_nova, dia_antiga, digitada, sem_marca = got
+    # 2,00 antes do grupamento × 10.000 ações de antes = o mesmo que 20,00 × 1.000 ações de hoje
+    assert antiga["cap"] == pytest.approx(2 * 1000 * 10 / 1e3) and antiga["pre"] == ["ABCD3"] and antiga["recipe"] == [["ABCD3", 10000]]
+    assert antiga["pl"] is None and antiga["pvp"] == pytest.approx(20 / 40)       # sem lucro dos controladores não há P/L
+    assert dia_nova["cap"] == pytest.approx(21 * 1000 / 1e3) and dia_nova["pre"] == [] and dia_nova["src"] == "live"
+    assert dia_antiga["cap"] == pytest.approx(2.1 * 10000 / 1e3) and dia_antiga["pre"] == ["ABCD3"]
+    assert digitada["cap"] == pytest.approx(19 * 1000 / 1e3) and digitada["pre"] == []
+    assert sem_marca["cap"] == pytest.approx(2 * 1000 / 1e3) and sem_marca["pre"] == []
+
+
+def test_base_da_cotacao_tem_a_mesma_regra_na_pagina_e_no_pipeline():
+    from pipeline.acoes import basis_factor
+    cases = [(21, 2, 10), (2.1, 2, 10), (6.4, 2, 10), (6.2, 2, 10), (0.52, 5, 0.1), (4.8, 5, 0.1), (1.7, 5, 0.1),
+             (3, 3, 1), (0, 2, 10), (2, 0, 10), (2, 2, 0), (None, 2, 10), (148.0, 1.02, 148.7), (1.3, 1.02, 148.7)]
+    got = json.loads(node(
+        "import { basisFactor } from './valor.js';"
+        "const cases = JSON.parse(process.argv[1]);"
+        "console.log(JSON.stringify(cases.map(([px, ref, k]) => basisFactor(px, ref, k))));", json.dumps(cases)))
+    assert got == [basis_factor(*c) for c in cases]
+    assert got[:5] == [1, 10, 1, 10, 1]

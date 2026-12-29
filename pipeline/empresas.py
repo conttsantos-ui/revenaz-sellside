@@ -10,9 +10,12 @@ Saída (tabelas DuckDB):
 from __future__ import annotations
 
 import re
+from collections import defaultdict
+from datetime import date
 
 import duckdb
 
+from . import acoes as A
 from . import config
 from .util import log, norm_name
 
@@ -65,6 +68,112 @@ def display_name(razao: str | None, comercial: str | None) -> str:
     if r and len(r) <= MAX_NAME:
         return r
     return c or r or (razao or "").strip()
+
+
+def share_counts(con: duckdb.DuckDBPyConnection, today: date | None = None) -> None:
+    """
+    Tabela temporária ``acoes``: a quantidade de ações de cada companhia, decidida por ``pipeline/acoes.py`` entre o
+    formulário de referência e a composição do capital das DFP/ITR, com a fonte, o estado e a alternativa.
+    """
+    today = today or date.today()
+    fre: dict[str, list] = defaultdict(list)
+    for cnpj, tipo, dt, q_on, q_pn, total in con.execute(f"""
+        WITH k AS (
+            SELECT CNPJ_Companhia AS cnpj, Tipo_Capital AS tipo, TRY_CAST(Data_Autorizacao_Aprovacao AS DATE) AS dt,
+                   TRY_CAST(Quantidade_Acoes_Ordinarias AS DOUBLE) AS q_on,
+                   TRY_CAST(Quantidade_Acoes_Preferenciais AS DOUBLE) AS q_pn,
+                   TRY_CAST(Quantidade_Total_Acoes AS DOUBLE) AS total,
+                   dense_rank() OVER (PARTITION BY CNPJ_Companhia
+                                      ORDER BY Data_Referencia DESC, TRY_CAST(Versao AS INTEGER) DESC) AS r
+            FROM '{W}/fre_capital.parquet')
+        SELECT cnpj, tipo, dt, q_on, q_pn, total FROM k WHERE r = 1 AND total > 0
+    """).fetchall():
+        fre[cnpj].append((tipo, dt, q_on, q_pn, total))
+
+    dem: dict[str, list] = defaultdict(list)   # do balanço mais recente para o mais antigo
+    for cnpj, dt, q_on, q_pn, total, tes in con.execute(f"""
+        SELECT cnpj, dt_refer, on_total, pn_total, total, treasury FROM read_parquet('{W}/fin/cap_*.parquet')
+        WHERE total > 0
+        QUALIFY row_number() OVER (PARTITION BY cnpj, dt_refer ORDER BY versao DESC) = 1
+        ORDER BY cnpj, dt_refer DESC
+    """).fetchall():
+        dem[cnpj].append(A.Count(q_on or 0.0, q_pn or 0.0, total, tes, dt))
+
+    # Lucro por ação básico e lucro de cada período da última entrega (no ITR, o acumulado do exercício e o
+    # trimestre), do mais longo para o mais curto. O lucro que se compara é o dos controladores; quando a entrega
+    # não o informa, vale o lucro total só se não há não controladores (individual, ou minoritários sem peso).
+    sem_minoritarios = {cd for cd, in con.execute("""
+        SELECT cd_cvm FROM fin_ltm
+        WHERE coalesce(minoritarios, 0) = 0 OR abs(minoritarios) <= 0.005 * abs(patrimonio_liquido)
+    """).fetchall()}
+    eps: dict[int, list] = defaultdict(list)     # cd -> [(dt_fim, Eps)]
+    sem_controlador: set[int] = set()
+    for cd, consol, dt_ini, dt_fim, e_on, e_pn, e_any, lucro_c, lucro_m, lucro in con.execute("""
+        WITH last AS (
+            SELECT DISTINCT cd_cvm, doc, dt_refer FROM fin_raw
+            WHERE stmt = 'DRE' AND cd_conta LIKE '3.99.01%'
+            QUALIFY dense_rank() OVER (PARTITION BY cd_cvm ORDER BY dt_refer DESC, doc) = 1)
+        SELECT f.cd_cvm, f.consol, f.dt_ini, f.dt_fim,
+               first(f.vl ORDER BY f.cd_conta) FILTER (f.cd_conta LIKE '3.99.01.%' AND f.vl <> 0
+                   AND regexp_matches(upper(trim(f.ds_conta)), '^(ON|ORD)')),
+               first(f.vl ORDER BY f.cd_conta) FILTER (f.cd_conta LIKE '3.99.01.%' AND f.vl <> 0
+                   AND regexp_matches(upper(trim(f.ds_conta)), '^(PN|PREF)')),
+               first(f.vl ORDER BY f.cd_conta) FILTER (f.cd_conta LIKE '3.99.01.%' AND f.vl <> 0),
+               max(f.vl) FILTER (length(f.cd_conta) = 7 AND f.ds_norm LIKE 'atribuido a%socios da empresa controladora%'),
+               max(f.vl) FILTER (length(f.cd_conta) = 7 AND f.ds_norm LIKE 'atribuido a%socios nao controladores%'),
+               max(f.vl) FILTER (length(f.cd_conta) = 4 AND regexp_matches(f.ds_norm,
+                   '^lucro ?(/|ou) ?prejuizo( liquido)?( consolidado)? do periodo'))
+        FROM fin_raw f JOIN last l USING (cd_cvm, doc, dt_refer)
+        WHERE f.stmt = 'DRE' AND f.dt_ini IS NOT NULL
+        GROUP BY ALL
+        ORDER BY f.cd_cvm, f.dt_ini
+    """).fetchall():
+        if e_on is None and e_pn is None:
+            e_on = e_any
+        if lucro_c or lucro_m:
+            ref = lucro_c
+        elif consol == "ind" or cd in sem_minoritarios:
+            ref = lucro
+        else:
+            ref = None
+            sem_controlador.add(cd)
+        eps[cd].append((dt_fim, A.Eps(e_on, e_pn, ref, dt_ini)))
+
+    rows = []
+    done: set[int] = set()
+    for cnpj, cd in con.execute(f"SELECT cnpj, cd_cvm FROM '{W}/cad.parquet' WHERE cnpj IS NOT NULL ORDER BY cd_cvm").fetchall():
+        if cd in done or cnpj not in fre:
+            continue
+        hist = dem.get(cnpj, [])
+        latest = hist[0] if hist else None
+        f = A.pick_fre(fre[cnpj], today, latest.total if latest else None)
+        # só vale o lucro por ação do mesmo balanço da composição do capital; o primeiro período é o acumulado
+        periods = [e for dt, e in eps.get(cd, []) if latest and dt == latest.dt]
+        r = A.resolve(f, latest, periods[0] if periods else None, [(h.dt, h.total) for h in hist[1:]])
+        if r is None:
+            continue
+        if r.fator and r.fonte == "DEM" and r.t0 is None:
+            scaled = [(h.dt, A.scale_dem(h, r.total)[0].total) for h in hist[1:]]
+            r.t0 = A.event_start(scaled, r.total)
+        done.add(cd)
+        # Conferência do lucro por ação com a contagem escolhida.
+        k = A.eps_check(A.Count(r.on, r.pn, r.total), r.tes, periods, r.estado,
+                        [(h.dt, A.scale_dem(h, r.total)[0].total) for h in hist])
+        if k is None and periods and cd in sem_controlador:
+            k = A.EpsCheck("sem_controlador", 0.0, 0.0)
+        rows.append((cd, r.dt, r.on, r.pn, r.total, r.tes, r.fonte, r.estado, r.alt_total, r.alt_dt, r.eps_total, r.fator, r.t0,
+                     *((k.motivo, k.erro, k.margem, k.media, k.de) if k else (None,) * 5)))
+
+    con.execute("""CREATE OR REPLACE TEMP TABLE acoes (cd_cvm INTEGER, dt_acoes DATE, on_total DOUBLE, pn_total DOUBLE,
+                   total DOUBLE, treasury DOUBLE, fonte VARCHAR, estado VARCHAR, alt_total DOUBLE, alt_dt DATE,
+                   eps_total DOUBLE, fator DOUBLE, t0 DATE, lpa_motivo VARCHAR, lpa_erro DOUBLE, lpa_margem DOUBLE,
+                   lpa_media DOUBLE, lpa_de DOUBLE)""")
+    if rows:
+        con.executemany("INSERT INTO acoes VALUES (" + ", ".join("?" * 18) + ")", rows)
+    states = defaultdict(int)
+    for row in rows:
+        states[row[7]] += 1
+    log("empresas: quantidade de ações — " + ", ".join(f"{k} {v}" for k, v in sorted(states.items(), key=lambda x: -x[1])))
 
 
 def build(con: duckdb.DuckDBPyConnection) -> None:
@@ -182,37 +291,7 @@ def build(con: duckdb.DuckDBPyConnection) -> None:
     """)
 
     # ------------------------------------------------------------------ ações em circulação
-    # Quantidade de ações: o formulário de referência traz a contagem exata, em unidades, e é reapresentado
-    # a cada alteração do capital. A "composição do capital" das DFP/ITR vem em unidades ou em milhares
-    # conforme a companhia, sem coluna que diga qual — serve só para as ações em tesouraria, depois de
-    # descoberta a escala pela comparação com o total do formulário de referência.
-    con.execute(f"""
-        CREATE OR REPLACE TEMP TABLE acoes AS
-        WITH fre AS (
-            SELECT k.CNPJ_Companhia AS cnpj,
-                   TRY_CAST(k.Quantidade_Acoes_Ordinarias AS DOUBLE) AS on_total,
-                   TRY_CAST(k.Quantidade_Acoes_Preferenciais AS DOUBLE) AS pn_total,
-                   TRY_CAST(k.Quantidade_Total_Acoes AS DOUBLE) AS total,
-                   coalesce(TRY_CAST(i.DT_RECEB AS DATE), TRY_CAST(k.Data_Autorizacao_Aprovacao AS DATE)) AS dt
-            FROM '{W}/fre_capital.parquet' k LEFT JOIN '{W}/fre_idx.parquet' i ON i.ID_DOC = k.ID_Documento
-            WHERE k.Tipo_Capital <> 'Capital Autorizado' AND TRY_CAST(k.Quantidade_Total_Acoes AS DOUBLE) > 0
-            QUALIFY row_number() OVER (
-                PARTITION BY k.CNPJ_Companhia
-                ORDER BY k.Data_Referencia DESC, TRY_CAST(k.Versao AS INTEGER) DESC,
-                         CASE k.Tipo_Capital WHEN 'Capital Integralizado' THEN 0 WHEN 'Capital Subscrito' THEN 1 ELSE 2 END,
-                         TRY_CAST(k.Data_Autorizacao_Aprovacao AS DATE) DESC NULLS LAST) = 1
-        ),
-        dem AS (
-            SELECT cnpj, total, treasury FROM read_parquet('{W}/fin/cap_*.parquet')
-            WHERE total > 0
-            QUALIFY row_number() OVER (PARTITION BY cnpj ORDER BY dt_refer DESC, versao DESC) = 1
-        )
-        SELECT c.cd_cvm, f.dt AS dt_acoes, f.on_total, f.pn_total, f.total,
-               CASE WHEN f.total / d.total BETWEEN 0.3 AND 3 THEN d.treasury
-                    WHEN f.total / d.total BETWEEN 300 AND 3000 THEN d.treasury * 1000 END AS treasury
-        FROM fre f JOIN '{W}/cad.parquet' c ON c.cnpj = f.cnpj LEFT JOIN dem d ON d.cnpj = f.cnpj
-        QUALIFY row_number() OVER (PARTITION BY c.cd_cvm ORDER BY f.dt DESC NULLS LAST) = 1
-    """)
+    share_counts(con)
 
     # ------------------------------------------------------------------ crescimento
     # Receita e EBITDA do último exercício completo, do anterior e de três anos antes.
@@ -268,8 +347,21 @@ def build(con: duckdb.DuckDBPyConnection) -> None:
                  WHERE t.cd_cvm = c.cd_cvm AND t.segmento IS NOT NULL) AS segmento,
                e.empregados, ff.free_float, ff.acionistas_pf, ff.acionistas_pj, ff.acionistas_inst,
                k.dt_acoes, k.on_total, k.pn_total, k.total AS acoes_total, k.treasury AS acoes_tesouraria,
-               l.base, l.dt_fim AS dt_base, l.consol, l.tpl,
-               l.receita, l.lucro_bruto, l.ebit, l.ebitda, l.da, l.lucro_liquido, l.lucro_controlador,
+               k.fonte AS acoes_fonte, k.estado AS acoes_estado, k.alt_total AS acoes_alt, k.alt_dt AS acoes_alt_dt,
+               k.eps_total AS acoes_eps, k.fator AS acoes_fator, k.t0 AS acoes_t0,
+               k.lpa_motivo, k.lpa_erro, k.lpa_margem, k.lpa_media, k.lpa_de,
+               l.base, l.dt_fim AS dt_base, l.consol, l.tpl, l.visoes,
+               l.receita, l.lucro_bruto, l.ebit, l.ebitda, l.da, l.lucro_liquido,
+               -- lucro dos controladores: o informado; sem ele, o lucro total quando não há não controladores
+               -- (com não controladores de até 2% do patrimônio o lucro total serve de aproximação, e a ficha avisa)
+               CASE WHEN l.lucro_controlador IS NOT NULL THEN l.lucro_controlador
+                    WHEN coalesce(l.minoritarios, 0) = 0 OR abs(l.minoritarios) <= 0.02 * abs(l.patrimonio_liquido)
+                    THEN l.lucro_liquido END AS lucro_controlador,
+               CASE WHEN l.lucro_liquido IS NULL THEN NULL
+                    WHEN l.lucro_controlador IS NOT NULL THEN 'informado'
+                    WHEN coalesce(l.minoritarios, 0) = 0 THEN 'total'
+                    WHEN abs(l.minoritarios) <= 0.02 * abs(l.patrimonio_liquido) THEN 'aprox'
+                    ELSE 'falta' END AS lucro_c_fonte,
                l.fco, l.capex, l.dividendos_pagos,
                l.ativo_total, l.caixa, l.aplicacoes, l.divida_bruta, l.divida_liquida,
                l.patrimonio_liquido, l.minoritarios,

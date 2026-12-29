@@ -170,6 +170,57 @@ def load_financials(con: duckdb.DuckDBPyConnection, *, only_years: set[int] | No
                 """)
 
 
+def load_scales(con: duckdb.DuckDBPyConnection, *, only_years: set[int] | None = None) -> None:
+    """Escala declarada e ativo total de cada entrega → ``warehouse/cvm/fin/esc_{doc}_{ano}.parquet``.
+
+    A companhia declara se os valores vão em reais ou em milhares, e às vezes declara errado. O balanço traz também
+    o comparativo do exercício anterior, na mesma escala; ele tem de bater com o que a própria companhia entregou
+    um ano antes, e é isso que ``pipeline/escala.py`` confere. Valores aqui ficam como vieram, sem aplicar a escala.
+    """
+    target = OUT / "fin"
+    target.mkdir(parents=True, exist_ok=True)
+    for doc, first in (("dfp", config.FIRST_DFP_YEAR), ("itr", config.FIRST_ITR_YEAR)):
+        for year in config.years(first):
+            if only_years and year not in only_years:
+                continue
+            zip_path = RAW / f"{doc}_cia_aberta_{year}.zip"
+            if not zip_path.exists():
+                continue
+            dest = target / f"esc_{doc}_{year}.parquet"
+            if dest.exists() and dest.stat().st_mtime >= zip_path.stat().st_mtime:
+                continue
+            wanted = {f"{doc}_cia_aberta_BPA_{c}_{year}.csv" for c in ("con", "ind")}
+            folder = _extract(zip_path.name, lambda n: n in wanted)
+            selects = []
+            for consol in ("con", "ind"):
+                path = folder / f"{doc}_cia_aberta_BPA_{consol}_{year}.csv"
+                if not path.exists() or path.stat().st_size < 200:
+                    continue
+                selects.append(f"""
+                    SELECT CAST(CD_CVM AS INTEGER) AS cd_cvm, '{doc.upper()}' AS doc, '{consol}' AS consol,
+                           CAST(DT_REFER AS DATE) AS dt_refer, CAST(VERSAO AS INTEGER) AS versao,
+                           upper(trim(ESCALA_MOEDA)) AS escala, ORDEM_EXERC LIKE '_LTIMO' AS corrente,
+                           TRY_CAST(DT_FIM_EXERC AS DATE) AS dt_fim, TRY_CAST(VL_CONTA AS DOUBLE) AS ativo
+                    FROM {csv(path)} WHERE CD_CONTA = '1'
+                """)
+            if not selects:
+                continue
+            con.execute(f"""
+                COPY (
+                    WITH raw AS ({" UNION ALL ".join(selects)}),
+                    latest AS (SELECT cd_cvm, dt_refer, max(versao) AS versao FROM raw GROUP BY ALL)
+                    SELECT cd_cvm, doc, consol, dt_refer, versao, any_value(escala) AS escala,
+                           max(ativo) FILTER (corrente) AS ativo,
+                           arg_max(ativo, dt_fim) FILTER (NOT corrente) AS ativo_ant,
+                           max(dt_fim) FILTER (NOT corrente) AS dt_ant
+                    FROM raw JOIN latest USING (cd_cvm, dt_refer, versao)
+                    GROUP BY cd_cvm, doc, consol, dt_refer, versao
+                    ORDER BY cd_cvm, dt_refer, consol
+                ) TO '{dest}' (FORMAT parquet)
+            """)
+    log("cvm: escala declarada das entregas conferida em " + str(len(list(target.glob("esc_*.parquet")))) + " arquivos")
+
+
 def load_registry(con: duckdb.DuckDBPyConnection) -> None:
     """Cadastro de companhias → ``warehouse/cvm/cad.parquet``."""
     OUT.mkdir(parents=True, exist_ok=True)
@@ -292,5 +343,6 @@ def load_filings(con: duckdb.DuckDBPyConnection) -> None:
 def load(con: duckdb.DuckDBPyConnection) -> None:
     load_registry(con)
     load_financials(con)
+    load_scales(con)
     load_forms(con)
     load_filings(con)

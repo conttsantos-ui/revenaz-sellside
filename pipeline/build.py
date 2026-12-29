@@ -9,7 +9,7 @@ from .util import log
 
 # Cada módulo expõe build(con). A ordem importa: os cruzamentos de entidades
 # dependem das tabelas de companhias e de demonstrações.
-STAGES = ("fin", "mercado", "empresas", "documentos", "fundos", "deals", "privadas", "entidades")
+STAGES = ("fin", "mercado", "empresas", "auditoria", "documentos", "fundos", "deals", "privadas", "entidades")
 
 
 def run(con: duckdb.DuckDBPyConnection, only: list[str] | None = None) -> None:

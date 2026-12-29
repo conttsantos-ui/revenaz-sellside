@@ -373,6 +373,17 @@
   .t td a.ext { display: inline-flex; vertical-align: -2px; color: var(--ink-3); }
   .t td a.ext:hover { color: var(--link); }
 
+  /* conferências dos números: situação (ponto + palavra) e marca nas listas */
+  .lv { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; color: var(--ink-2); }
+  .lv.ok { color: var(--ink); }
+  .lv.atencao { color: var(--warn-ink); font-weight: 650; }
+  .audm { display: inline-flex; vertical-align: -2px; margin-left: 5px; color: var(--warn-ink); }
+  .audm:hover { color: var(--ink); }
+  .t.aud td { vertical-align: top; padding-top: 6px; padding-bottom: 6px; line-height: 1.45; }
+  .t.aud td.k { font-weight: 600; color: var(--ink); white-space: nowrap; }
+  .t.aud td.x { max-width: 104ch; color: var(--ink); }
+  .t.aud tbody tr:hover > td { background: none; }
+
   .empty { padding: 28px 20px; max-width: 60ch; color: var(--ink-2); line-height: 1.5; }
   .empty b { display: block; color: var(--ink); font-size: 14px; margin-bottom: 4px; }
 
