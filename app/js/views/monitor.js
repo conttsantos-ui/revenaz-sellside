@@ -2,6 +2,7 @@
 import { h, set, C, Table, block, extLink } from '../ui.js';
 import * as F from '../fmt.js';
 import * as S from '../store.js';
+import * as L from '../live.js';
 import { list, exportButtons } from '../caps.js';
 
 const MNA_TAGS = new Set(['aquisicao', 'alienacao', 'fusao', 'controle', 'opa', 'fechamento', 'parceria', 'cade']);
@@ -25,7 +26,7 @@ export async function mount(el, ctx) {
     const n30 = mna.filter((x) => x.dt >= d30).length, n60 = mna.filter((x) => x.dt >= d60 && x.dt < d30).length;
     const out = [
       kpi('Companhias abertas', F.int(meta.contagens.empresas), `${F.int(quoted.length)} com valor de mercado`, '#screener'),
-      kpi('Valor de mercado somado', F.brlMil(cap), `cotações de ${F.date(meta.cobertura.cotacao)}`, '#screener'),
+      kpi('Valor de mercado somado', F.brlMil(cap), L.isOn() ? `último negócio ${F.dhm(S.live.last)}` : `cotações de ${F.date(meta.cobertura.cotacao)}`, '#screener'),
       kpi('Anúncios de M&A em 30 dias', F.int(n30), `${F.int(n60)} nos 30 dias anteriores`, '#operacoes'),
     ];
     if (deals) {
@@ -35,6 +36,41 @@ export async function mount(el, ctx) {
     out.push(kpi('Fundos de participações', F.int(meta.contagens.fips), `${F.int(meta.contagens.gestoras)} gestoras`, '#investidores'));
     if (hasPriv) out.push(kpi('Empresas fechadas', F.int(meta.contagens.privadas), 'cadastro da Receita Federal', '#privadas'));
     return h('div', { class: 'kpis' }, out);
+  }
+
+  /* ---------------------------------------------------------------- pregão (só com as cotações do dia ligadas) */
+
+  function pregao() {
+    const lv = S.live;
+    if (!L.isOn() || lv.last == null) return null;
+    const day = F.spDay(lv.last);
+    const rows = [];
+    for (const e of idx.list) {
+      if (e.sit !== 'A') continue;
+      const tk = S.mainTicker(e), q = tk && lv.rows.get(tk);
+      if (!q || q.d !== day || !(q.prev > 0)) continue;
+      rows.push({ e, tk, px: q.px, chg: q.px / q.prev - 1, medio: (q.volavg || 0) * q.px, giro: (q.vol || 0) * q.px });
+    }
+    if (!rows.length) return null;
+    const liquid = rows.filter((r) => r.medio >= 1e6);
+    const BIG = 'Variação de 20% ou mais: pode refletir grupamento, desdobramento ou provento, e não só o pregão. Confira os anúncios da companhia.';
+    const top = (list, key, dir) => [...list].sort((a, b) => dir * (b[key] - a[key])).slice(0, 8);
+    const table = (list, last) => h('table', { class: 't' },
+      h('thead', null, h('tr', null, h('th', null, 'Companhia'), h('th', { class: 'num' }, 'Último (R$)'), h('th', { class: 'num' }, 'Dia'), last ? h('th', { class: 'num' }, 'Giro') : null)),
+      h('tbody', null, list.map((r) => h('tr', null,
+        h('td', null, h('a', { href: `#empresa-${r.e.cd}`, title: r.e.razao }, r.e.nome), ' ', h('span', { class: 'tk' }, r.tk)),
+        h('td', { class: 'num rep' }, F.num(r.px, 2)),
+        h('td', { class: 'num ' + (r.chg < 0 ? 'neg' : 'calc'), title: Math.abs(r.chg) >= 0.2 ? BIG : null }, F.delta(r.chg), Math.abs(r.chg) >= 0.2 ? '*' : null),
+        last ? h('td', { class: 'num calc' }, F.brl(r.giro, false)) : null))));
+    const up = top(liquid, 'chg', 1), down = top(liquid, 'chg', -1), active = top(rows, 'giro', 1);
+    const big = [...up, ...down, ...active].some((r) => Math.abs(r.chg) >= 0.2);
+    const src = `Fonte: Google Finance, pela sua planilha. Último negócio às ${F.hm(lv.last)} de ${F.date(day)}` + (lv.delay ? `, com atraso de ${lv.delay} minutos.` : '.');
+    return h('div', { class: 'cells c111' },
+      block({ title: 'Maiores altas do pregão', unit: 'contra o fechamento anterior', flush: true, body: table(up),
+        foot: 'Entre as ações com giro médio de R$ 1 milhão por dia ou mais.' + (big ? ' * Variação de 20% ou mais pode refletir grupamento, desdobramento ou provento: confira os anúncios.' : '') }),
+      block({ title: 'Maiores baixas do pregão', unit: 'contra o fechamento anterior', flush: true, body: table(down), foot: src }),
+      block({ title: 'Mais negociadas hoje', unit: 'giro em R$', flush: true, body: table(active, true),
+        foot: 'Giro aproximado: quantidade negociada no dia vezes o último preço.' }));
   }
 
   /* ---------------------------------------------------------------- blocos */
@@ -55,14 +91,16 @@ export async function mount(el, ctx) {
   const watchHost = h('div');
   function drawWatch() {
     const items = watch.values().map((w) => idx.byCd.get(+w.id) || idx.byCd.get(w.cd)).filter(Boolean);
-    const lastOf = new Map();
+    const lastOf = new Map(), on = L.isOn();
     for (const ev of mna) if (ev.e && !lastOf.has(ev.e.cd)) lastOf.set(ev.e.cd, ev);
     set(watchHost, block({
       title: 'Sua lista', unit: items.length ? F.unitLabel() : null, flush: true,
       body: items.length ? h('table', { class: 't' },
-        h('thead', null, h('tr', null, h('th', null, 'Companhia'), h('th', { class: 'num' }, 'Valor de mercado'), h('th', { class: 'num' }, 'EV/EBITDA'), h('th', null, 'Último anúncio'))),
-        h('tbody', null, items.map((e) => { const ev = lastOf.get(e.cd); return h('tr', null,
-          h('td', null, h('a', { href: `#empresa-${e.cd}`, title: e.razao }, e.nome), ' ', h('span', { class: 'tk' }, e.tks[0] || '')),
+        h('thead', null, h('tr', null, h('th', null, 'Companhia'), on ? h('th', { class: 'num' }, 'Último (R$)') : null, on ? h('th', { class: 'num' }, 'Dia') : null,
+          h('th', { class: 'num' }, 'Valor de mercado'), h('th', { class: 'num' }, 'EV/EBITDA'), h('th', null, 'Último anúncio'))),
+        h('tbody', null, items.map((e) => { const ev = lastOf.get(e.cd), tk = S.mainTicker(e), q = tk ? S.quote(e, tk) : null, d = tk ? S.dayChange(tk) : null; return h('tr', null,
+          h('td', null, h('a', { href: `#empresa-${e.cd}`, title: e.razao }, e.nome), ' ', h('span', { class: 'tk' }, tk || '')),
+          on ? h('td', { class: 'num rep' }, q ? F.num(q.px, 2) : F.DASH) : null, on ? h('td', { class: 'num ' + (d < 0 ? 'neg' : 'calc') }, F.delta(d)) : null,
           h('td', { class: 'num calc' }, F.money(e.v?.cap)), h('td', { class: 'num calc' }, F.mult(e.v?.evebitda)),
           h('td', { class: 'muted', title: ev?.assunto || '' }, ev ? F.dshort(ev.dt) : F.DASH)); })))
         : h('div', { class: 'empty', style: { padding: '22px 14px' } }, h('b', null, 'Nada na sua lista ainda.'), 'Abra a ficha de uma companhia e use Acompanhar: ela passa a aparecer aqui, com valor de mercado e o último anúncio.'),
@@ -97,9 +135,9 @@ export async function mount(el, ctx) {
     return block({
       title: 'Múltiplos por setor', unit: `mediana das companhias listadas; valor de mercado em ${F.unitLabel()}`, flush: true,
       actions: exportButtons(() => ({ matrix: table.matrix(), kinds: table.kinds(), name: 'Múltiplos por setor',
-        notes: [`Fonte: CVM. Medianas por setor entre companhias com cotação em ${F.date(meta.cobertura.cotacao)}; múltiplos negativos ficam fora.`] })),
+        notes: [`Fonte: CVM. Medianas por setor entre companhias cotadas. ${L.stamp(meta.cobertura)}. Múltiplos negativos ficam fora.`] })),
       body: table.el,
-      foot: `Setores com ao menos três companhias cotadas. Cotações de ${F.date(meta.cobertura.cotacao)}, resultados dos últimos doze meses; múltiplos negativos ficam fora da mediana.`,
+      foot: `Setores com ao menos três companhias cotadas. ${L.stamp(meta.cobertura)}; resultados dos últimos doze meses; múltiplos negativos ficam fora da mediana.`,
     });
   }
 
@@ -140,7 +178,7 @@ export async function mount(el, ctx) {
   }
 
   function draw() {
-    set(body, kpis(),
+    set(body, kpis(), pregao(),
       h('div', { class: 'cells c2' }, feed(), h('div', null, watchHost, mandHost)),
       h('div', { class: 'cells c2' }, sectors(), recentDeals()));
     drawWatch();
@@ -148,15 +186,24 @@ export async function mount(el, ctx) {
   }
 
   const offWatch = watch.onChange(drawWatch), offMand = mandatos.onChange(drawMandates);
+  const quoteBtn = h('button', { class: 'btn', type: 'button', onclick: () => ctx.quotes() });
+  const paintQuoteBtn = () => {
+    const ph = L.state.phase;
+    quoteBtn.hidden = ph === 'unavailable' || ph === 'idle';
+    quoteBtn.textContent = ph === 'on' ? `Cotações do dia: ${F.dhm(S.live.last)}` : ph === 'starting' ? 'Lendo cotações…' : 'Ligar cotações do dia';
+    quoteBtn.classList.toggle('on', ph === 'on');
+  };
+  const offLive = L.subscribe(paintQuoteBtn);
+  paintQuoteBtn();
   set(el,
     h('header', { class: 'vh' }, h('h1', null, 'Monitor'),
       h('span', { class: 'meta' }, `Demonstrações até ${F.quarter(meta.cobertura.ultimo_trimestre)}, documentos até ${F.date(meta.cobertura.ultimo_evento)}.`),
-      h('div', { class: 'act' }, h('a', { class: 'btn', href: '#fontes' }, 'Fontes e método'))),
+      h('div', { class: 'act' }, quoteBtn, h('a', { class: 'btn', href: '#fontes' }, 'Fontes e método'))),
     body);
   draw();
 
   return {
     refresh() { draw(); },
-    destroy() { offWatch(); offMand(); },
+    destroy() { offWatch(); offMand(); offLive(); },
   };
 }

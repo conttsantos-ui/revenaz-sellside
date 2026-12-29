@@ -64,3 +64,151 @@ def test_planilha_exportada_abre_como_xlsx(tmp_path):
             if name.endswith((".xml", ".rels")):
                 ElementTree.fromstring(z.read(name))     # todo XML é bem formado
     assert "A &amp; B &lt;S.A.&gt;" in sheet and "1234.5" in sheet and "Fonte: teste." in sheet
+
+
+# ---------------------------------------------------------------- cotações do dia e valor de mercado (valor.js, store.js)
+
+def _casos_de_receita(n=400, seed=7):
+    """Casos sorteados (com semente fixa) cobrindo uma e duas classes, unit, tesouraria, classe residual e cotação antiga."""
+    import random
+    rnd = random.Random(seed)
+    casos = []
+    for _ in range(n):
+        on = rnd.choice([0, 0, 1_000, 250_000, 1_000_000])
+        pn = rnd.choice([0, 0, 500, 300_000, 2_000_000])
+        total = rnd.choice([0, on + pn, on + pn + 10])
+        tes = rnd.choice([0, 0, 100, 50_000, 5_000_000])
+        cotacoes = {}
+        for tk in rnd.sample(["ABCD3", "ABCD4", "ABCD5", "ABCD6", "ABCD11", "ABCD34"], rnd.randint(0, 4)):
+            cotacoes[tk] = (rnd.choice([0, 3, 3, 40]), rnd.random() < 0.7)
+        unit = rnd.choice([None, None, (1, 4), (1, 2), (0, 0)])
+        casos.append({"on": on, "pn": pn, "total": total, "tes": tes, "cot": cotacoes, "unit": unit})
+    return casos
+
+
+def test_receita_do_valor_de_mercado_igual_a_do_pipeline():
+    from pipeline import mercado
+    casos = _casos_de_receita()
+    esperado = []
+    for c in casos:
+        quotes = {tk: (mercado.classe(tk), fundos, recente) for tk, (fundos, recente) in c["cot"].items()}
+        r = mercado.cap_recipe(c["on"], c["pn"], c["total"], c["tes"], quotes, unit=tuple(c["unit"]) if c["unit"] else None)
+        esperado.append(None if r is None else {"recipe": [[tk, mult] for tk, mult in r[0]], "approx": bool(r[1])})
+    js = json.loads(node(
+        "import { classOf, capRecipe } from './valor.js';"
+        "const casos = JSON.parse(process.argv[1]);"
+        "console.log(JSON.stringify(casos.map((c) => {"
+        "  const quotes = new Map(Object.entries(c.cot).map(([tk, [fundos, recente]]) => [tk, { kind: classOf(tk), weight: fundos, fresh: recente }]));"
+        "  return capRecipe(c.on, c.pn, c.total, c.tes, quotes, c.unit);"
+        "})));", json.dumps(casos)))
+    assert len(js) == len(esperado)
+    com_valor = 0
+    for caso, a, b in zip(casos, js, esperado):
+        if b is None:
+            assert a is None, caso
+            continue
+        com_valor += 1
+        assert a["approx"] == b["approx"], caso
+        assert [tk for tk, _ in a["recipe"]] == [tk for tk, _ in b["recipe"]], caso
+        for (_, x), (_, y) in zip(a["recipe"], b["recipe"]):
+            assert x == pytest.approx(y, rel=1e-12), caso
+    assert com_valor > 100  # o sorteio precisa exercitar a conta, não só os casos sem cotação
+
+
+def test_classe_pelo_codigo_igual_a_do_pipeline():
+    from pipeline import mercado
+    codigos = ["PETR3", "PETR4", "SAPR11", "AAPL34", "BRKM5", "ELET6", "BPAC11", "MSFT34", "A1AP34", "TAEE11", "USIM5", "CMIG4"]
+    js = json.loads(node("import { classOf } from './valor.js'; console.log(JSON.stringify(JSON.parse(process.argv[1]).map(classOf)));", json.dumps(codigos)))
+    assert js == [mercado.classe(c) for c in codigos]
+
+
+PLANILHA = [
+    ["codigo", "preco", "hora_negocio", "fechamento_anterior", "volume_dia", "volume_medio", "max_52s", "atraso_min", "planilha_calculada_em",
+     "min_52s", "acoes", "lucro_por_acao_12m", "", "", "com_preco", "calculada_em_texto", "decimal"],
+    ["PETR4", "42.14", "46385.72115", "41.63", "43299700", "52390432", "56.43", "15", "12/29/2026 17:33:39", "26.22", "5446501379", "10.89", "", "",
+     "432", "2026-12-29 17:33:39", "1.5"],
+    ["VALE3", "54.89", "46385.71933", "55.22", "7409000", "21151687", "89.13", "", "", "54.19", "4255762795", "0.51"],
+    ["BPAC11", "55.16", "46385.71898", "54.56", "2644100", "14001010", "84.59", "", "", "48.15", "0", "1.63"],
+    ["SALT3", "0", "", "", "", "", "", "", "", "", "", ""],          # sem negócio: fica fora
+    ["RAIZ4", "", "", "", "", "", "", "", "", "", "", ""],           # o Google não tem o código
+    ["AMBP3", "0.11", "46345.5", "0.12", "", "1,234,567", "", "", "", "", "", ""],  # último negócio antigo, milhar com vírgula
+    ["nota", "1", "46385.7", "", "", "", "", "", "", "", "", ""],     # linha que não é código de negociação
+    ["WEGE3", "#N/A", "46385.7", "", "", "", "", "", "", "", "", ""],  # erro da fórmula não vira preço
+]
+
+
+def test_leitura_da_planilha_de_cotacoes():
+    got = json.loads(node(
+        "import { parseQuoteSheet } from './valor.js';"
+        "const r = parseQuoteSheet(JSON.parse(process.argv[1]));"
+        "console.log(JSON.stringify({ rows: [...r.rows], delay: r.delay, calc: r.calc, last: r.last, problems: r.problems }));", json.dumps(PLANILHA)))
+    rows = dict(got["rows"])
+    assert list(rows) == ["PETR4", "VALE3", "BPAC11", "AMBP3"]
+    petr = rows["PETR4"]
+    assert (petr["px"], petr["prev"], petr["vol"], petr["volavg"], petr["hi"], petr["lo"], petr["sh"], petr["eps"]) == (
+        42.14, 41.63, 43299700, 52390432, 56.43, 26.22, 5446501379, 10.89)
+    # 46385 = 29/12/2026; 0,72115 do dia = 17:18:27 em São Paulo = 20:18:27 UTC
+    from datetime import datetime, timezone
+    assert datetime.fromtimestamp(petr["t"] / 1000, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S") == "2026-12-29 20:18:27"
+    assert petr["d"] == "2026-12-29"
+    assert rows["BPAC11"]["sh"] is None            # quantidade zero não é dado
+    assert rows["AMBP3"]["d"] == "2026-11-19" and rows["AMBP3"]["volavg"] == 1234567
+    assert got["delay"] == 15 and got["problems"] == []
+    assert datetime.fromtimestamp(got["calc"] / 1000, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S") == "2026-12-29 20:33:39"
+    assert got["last"] == petr["t"]
+
+
+def test_planilha_com_virgula_decimal_e_sem_cabecalho():
+    br = [["codigo", "preco", "hora_negocio", "fechamento_anterior", "volume_medio", "atraso_min", "calculada_em_texto", "decimal"],
+          ["PETR4", "42,14", "46385,72115", "41,63", "52.390.432", "15", "2026-12-29 17:33:39", "1,5"],
+          ["VALE3", "1.054,89", "29/12/2026 17:15:50", "55,22", "21.151.687"]]
+    got = json.loads(node(
+        "import { parseQuoteSheet } from './valor.js';"
+        "const out = JSON.parse(process.argv[1]).map((m) => { const r = parseQuoteSheet(m); return { rows: [...r.rows], problems: r.problems }; });"
+        "console.log(JSON.stringify(out));", json.dumps([br, [["a", "b"], ["PETR4", "1"]], [], "texto"])))
+    rows = dict(got[0]["rows"])
+    assert rows["PETR4"]["px"] == 42.14 and rows["PETR4"]["volavg"] == 52390432 and rows["PETR4"]["d"] == "2026-12-29"
+    assert rows["VALE3"]["px"] == 1054.89 and rows["VALE3"]["d"] == "2026-12-29"
+    assert [g["problems"] for g in got[1:]] == [["cabecalho"], ["vazia"], ["vazia"]]
+
+
+def test_link_da_planilha_e_modelo():
+    got = json.loads(node(
+        "import { sheetId, sheetTemplate } from './valor.js';"
+        "const ids = JSON.parse(process.argv[1]).map(sheetId);"
+        "console.log(JSON.stringify({ ids, modelo: sheetTemplate(['PETR4', 'VALE3', 'ITUB4']) }));",
+        json.dumps(["https://docs.google.com/spreadsheets/d/1AbC_def-GHIjklMNOpqrSTUvwxYZ0123456789abcdEF/edit#gid=0",
+                    "1AbC_def-GHIjklMNOpqrSTUvwxYZ0123456789abcdEF", "https://exemplo.com/outra", "curto", "", None])))
+    assert got["ids"] == ["1AbC_def-GHIjklMNOpqrSTUvwxYZ0123456789abcdEF", "1AbC_def-GHIjklMNOpqrSTUvwxYZ0123456789abcdEF", None, None, None, None]
+    modelo = got["modelo"]
+    assert [r[0] for r in modelo] == ["codigo", "PETR4", "VALE3", "ITUB4"]
+    assert modelo[1][1] == '=MAP($A$2:$A$4;LAMBDA(t;IFNA(GOOGLEFINANCE("BVMF:"&t;"price");"")))'
+    assert len(modelo[0]) == len(modelo[1]) and all(len(r) == 1 for r in modelo[2:])
+    # Nenhuma fórmula usa vírgula como separador nem número com casa decimal: vale em qualquer configuração regional.
+    assert not any("," in c or "1.5" in c for c in modelo[1][1:])
+
+
+def test_valor_de_mercado_troca_de_cotacao_na_ordem_certa():
+    """Digitada > do dia > fim de mês da CVM; o valor de mercado segue a cotação em uso, classe por classe."""
+    got = json.loads(node(
+        "import * as S from './store.js';"
+        "const e = { tks: ['ABCD3', 'ABCD4'], tpl: 'g', q_on: 1000, q_pn: 3000, acoes: 4000, tes: 400, dl: 50, mino: 5, ebitda: 20, rec: 100, ebit: 10, llc: 8, plc: 40,"
+        "  cot: [['ABCD3', 'ON', 10, '2026-11-30', 12], ['ABCD4', 'PN', 8, '2026-11-30', 30]] };"
+        "const snap = () => { const v = S.valuation(e); return v && { cap: v.cap, ev: v.ev, src: v.src, manual: v.manual, dt: v.dt, t: v.t, recipe: v.recipe, evebitda: v.evebitda, px: S.quote(e, 'ABCD4').px, base: S.baseQuote(e, 'ABCD4').px }; };"
+        "const out = [snap()];"
+        "const t = Date.UTC(2026, 11, 29, 20, 0, 0);"
+        "S.live.rows = new Map([['ABCD4', { px: 9, t, d: '2026-12-29', prev: 8.5, volavg: 1e6 }]]); S.live.last = t; out.push(snap());"
+        "S.live.rows.set('ABCD3', { px: 11, t, d: '2026-12-29', prev: 11, volavg: 5e5 }); out.push(snap()); out.push(S.dayChange('ABCD4'));"
+        "S.overrides.set('ABCD4', 7); out.push(snap());"
+        "S.overrides.clear(); S.live.rows = new Map(); S.live.last = null; out.push(snap());"
+        "console.log(JSON.stringify(out));"))
+    cvm, misto, dia, variacao, digitada, de_volta = got
+    fora = 1 - 400 / 4000  # fração fora da tesouraria
+    assert cvm["src"] == "cvm" and cvm["cap"] == pytest.approx((10 * 1000 + 8 * 3000) * fora / 1e3)
+    assert cvm["ev"] == pytest.approx(cvm["cap"] + 50 + 5) and cvm["evebitda"] == pytest.approx(cvm["ev"] / 20)
+    assert misto["src"] == "misto" and misto["cap"] == pytest.approx((10 * 1000 + 9 * 3000) * fora / 1e3) and misto["t"] is None
+    assert dia["src"] == "live" and dia["cap"] == pytest.approx((11 * 1000 + 9 * 3000) * fora / 1e3) and dia["dt"] == "2026-12-29" and dia["t"] is not None
+    assert variacao == pytest.approx(9 / 8.5 - 1)
+    assert digitada["src"] == "manual" and digitada["manual"] and digitada["px"] == 7 and digitada["base"] == 9
+    assert digitada["cap"] == pytest.approx((11 * 1000 + 7 * 3000) * fora / 1e3)
+    assert de_volta == cvm

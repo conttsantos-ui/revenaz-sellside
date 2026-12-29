@@ -2,6 +2,7 @@
 import { h, set, C, Table, block, icon, popover, closePop, segmented, nextId, empty } from '../ui.js';
 import * as F from '../fmt.js';
 import * as S from '../store.js';
+import * as L from '../live.js';
 import * as G from '../charts.js';
 import { exportButtons, list, newId, storageNote } from '../caps.js';
 
@@ -105,12 +106,12 @@ export async function mount(el, ctx) {
   const priceCell = (e) => {
     const tk = (e.v?.recipe?.[0]?.[0]) || e.tks[0];
     if (!tk) return F.DASH;
-    const q = S.quote(e, tk), cvm = e.cot?.find((c) => c[0] === tk)?.[2];
-    const inp = h('input', { class: 'cellin', inputmode: 'decimal', value: q ? F.num(q.px, 2) : '', placeholder: cvm != null ? F.num(cvm, 2) : 'digite',
-      title: `${tk}: ${q?.manual ? 'cotação digitada' : q ? 'fechamento de ' + F.date(q.dt) : 'sem cotação na CVM'}`, 'aria-label': `Cotação de ${tk}, em reais por ação` });
+    const q = S.quote(e, tk), base = S.baseQuote(e, tk)?.px;
+    const inp = h('input', { class: 'cellin', inputmode: 'decimal', value: q ? F.num(q.px, 2) : '', placeholder: base != null ? F.num(base, 2) : 'digite',
+      title: `${tk}: ${q?.manual ? 'cotação digitada' : q?.src === 'live' ? 'último negócio de ' + F.dhm(q.t) : q ? 'fechamento de ' + F.date(q.dt) : 'sem cotação'}`, 'aria-label': `Cotação de ${tk}, em reais por ação` });
     inp.addEventListener('change', () => {
       const x = F.parse(inp.value);
-      if (x == null || x <= 0 || (cvm != null && Math.abs(x - cvm) < 0.005)) precos.remove(tk); else precos.put(tk, { px: x, em: new Date().toISOString().slice(0, 10) });
+      if (x == null || x <= 0 || (base != null && Math.abs(x - base) < 0.005)) precos.remove(tk); else precos.put(tk, { px: x, em: new Date().toISOString().slice(0, 10) });
     });
     inp.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') inp.blur(); });
     return inp;
@@ -151,7 +152,7 @@ export async function mount(el, ctx) {
     const stats = columns.map((c) => (c.stat ? statOf(c, table.rows) : null));
     for (const [key, label] of STAT_ROWS) m.push(columns.slice(0, -1).map((c, j) => (j === 0 ? label : stats[j] ? stats[j][key] : null)));
     return { matrix: m, kinds: table.kinds().slice(0, -1), name: st.alvo.nome ? `Comps ${st.alvo.nome}` : 'Comps',
-      notes: [`Fonte: CVM (DFP/ITR, formulário de referência e carteiras de fundos). Valores em ${F.unitLabel()}; cotações de ${F.date(meta.cobertura.cotacao)} salvo as digitadas.`,
+      notes: [`Fonte: CVM (DFP/ITR, formulário de referência e carteiras de fundos). Valores em ${F.unitLabel()}. ${L.stamp(meta.cobertura)}, salvo as digitadas.`,
         'Múltiplos negativos ou acima de 1.000x ficam fora das estatísticas. EBITDA sem ajustes.'] };
   };
 
@@ -229,11 +230,16 @@ export async function mount(el, ctx) {
   const offSaved = saved.onChange(paintOpen);
   paintOpen();
 
-  set(head, h('h1', null, 'Comps'),
-    h('span', { class: 'meta' }, `Múltiplos de mercado com as cotações de ${F.date(meta.cobertura.cotacao)} e resultados dos últimos doze meses.`),
+  const metaEl = h('span', { class: 'meta' });
+  const paintMeta = () => {
+    metaEl.textContent = (L.isOn() ? `Múltiplos de mercado com as cotações do pregão (último negócio ${F.dhm(S.live.last)})` : `Múltiplos de mercado com as cotações de ${F.date(meta.cobertura.cotacao)}`)
+      + ' e resultados dos últimos doze meses.';
+  };
+  set(head, h('h1', null, 'Comps'), metaEl,
     h('div', { class: 'act' }, saveBtn, openBtn, exportButtons(exportData)));
 
   function draw() {
+    paintMeta();
     const list_ = rows();
     set(setbar, datalist, addInput, sectorBtn,
       list_.map((e) => h('span', { class: 'chip' }, h('a', { href: `#empresa-${e.cd}`, style: { color: 'inherit' } }, e.code),

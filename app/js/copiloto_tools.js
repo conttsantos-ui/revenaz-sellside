@@ -46,8 +46,16 @@ function findCompany(idx, text) {
   return idx.byTicker.get(t.toUpperCase()) || S.searchCompanies(idx, t, 1)[0] || null;
 }
 
+const ORIGEM = { live: 'último negócio do dia, com atraso de 15 minutos (Google Finance, pela planilha de quem usa)', cvm: 'fechamento de fim de mês (CVM, carteiras de fundos)',
+  manual: 'digitada por quem usa o terminal', misto: 'parte do dia, parte de fim de mês' };
+/** Cotação em uso de cada código da companhia, com variação do dia quando as cotações do dia estão ligadas. */
+const cotacaoDe = (e) => {
+  const out = e.tks.map((tk) => { const q = S.quote(e, tk), d = S.dayChange(tk); return q ? compact({ codigo: tk, preco: q.px, data: q.dt, variacao_no_dia_pct: pc(d) }) : null; }).filter(Boolean);
+  return out.length ? out : null;
+};
+
 const linha = (e) => compact({
-  cvm: e.cd, nome: e.nome, ticker: e.tks[0], setor: e.setor, base: e.base === 'LTM' ? `doze meses até ${e.dt}` : `exercício encerrado em ${e.dt}`,
+  cvm: e.cd, nome: e.nome, ticker: S.mainTicker(e), setor: e.setor, base: e.base === 'LTM' ? `doze meses até ${e.dt}` : `exercício encerrado em ${e.dt}`,
   receita: mi(e.rec), ebitda: e.tpl === 'g' ? mi(e.ebitda) : null, margem_ebitda_pct: pc(e.me), lucro_liquido: mi(e.ll),
   divida_liquida: e.tpl === 'g' ? mi(e.dl) : null, dl_ebitda: r1(e.alav), crescimento_receita_pct: pc(e.g),
   valor_de_mercado: mi(e.v?.cap), ev: mi(e.v?.ev), ev_ebitda: r1(e.v?.evebitda), ev_receita: r1(e.v?.evrec), p_l: r1(e.v?.pl), p_vp: r1(e.v?.pvp),
@@ -116,7 +124,7 @@ export async function buildTools(ctx, trace) {
       return compact({ ...linha(e), razao_social: e.razao, cnpj: e.cnpj, uf: e.uf, controle: cad.controle ? F.title(cad.controle) : null,
         atividade: cad.atividade ? String(cad.atividade).slice(0, 320) : null, empregados: e.emp, free_float_pct: e.ff,
         caixa: mi(e.cx), divida_bruta: geral ? mi(e.db) : null, patrimonio_liquido: mi(e.pl), capex: mi(e.capex), fluxo_de_caixa_operacional: mi(e.fco),
-        data_da_cotacao: e.v?.dt, historico_anual: historico, principais_acionistas: acionistas, anuncios_recentes: anuncios, unidade: 'R$ milhões' });
+        data_da_cotacao: e.v?.dt, origem_da_cotacao: ORIGEM[e.v?.src] || null, cotacao: cotacaoDe(e), historico_anual: historico, principais_acionistas: acionistas, anuncios_recentes: anuncios, unidade: 'R$ milhões' });
     },
   });
 

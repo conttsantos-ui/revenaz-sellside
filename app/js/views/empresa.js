@@ -2,6 +2,7 @@
 import { h, set, C, Table, block, vizBlock, miniTable, sheet, facts, extLink, icon, segmented, toggle, note, empty } from '../ui.js';
 import * as F from '../fmt.js';
 import * as S from '../store.js';
+import * as L from '../live.js';
 import * as G from '../charts.js';
 import { exportButtons, list } from '../caps.js';
 import { CTRL } from './screener.js';
@@ -199,7 +200,7 @@ export async function mount(el, ctx, route) {
 
   function kpis() {
     const v = e.v;
-    const quoteNote = v ? (v.manual ? 'cotação digitada' : `cotação de ${F.date(v.dt)}`) + (v.approx ? ', aproximado' : '') : 'sem cotação';
+    const quoteNote = v ? (v.manual ? 'cotação digitada' : v.src === 'live' ? `último negócio ${F.dhm(v.t)}` : `cotação de ${F.date(v.dt)}`) + (v.approx ? ', aproximado' : '') : 'sem cotação';
     const out = [kpi('Valor de mercado', v ? F.brlMil(v.cap) : F.DASH, 'calc', quoteNote)];
     if (tpl === 'g') {
       out.push(
@@ -278,6 +279,33 @@ export async function mount(el, ctx, route) {
     });
   }
 
+  /** O pregão do dia para os códigos da companhia (só com as cotações do dia ligadas). */
+  function pregao() {
+    if (!L.isOn()) return null;
+    const rows = e.tks.map((tk) => [tk, S.live.rows.get(tk)]).filter(([, q]) => q);
+    if (!rows.length) return null;
+    const range = (q) => {
+      if (!(q.hi > 0) || !(q.lo > 0) || q.hi <= q.lo) return F.DASH;
+      const pos = Math.max(0, Math.min(1, (q.px - q.lo) / (q.hi - q.lo)));
+      return h('span', { class: 'rng', title: `Mínima de R$ ${F.num(q.lo, 2)} e máxima de R$ ${F.num(q.hi, 2)} em 52 semanas; o último preço está a ${F.pct(pos, 0)} do caminho` },
+        F.num(q.lo, 2), h('i', null, h('b', { style: { left: `${(pos * 100).toFixed(1)}%` } })), F.num(q.hi, 2));
+    };
+    const table = h('table', { class: 't' },
+      h('thead', null, h('tr', null, h('th', null, 'Código'), h('th', { class: 'num' }, 'Último (R$)'), h('th', { class: 'num' }, 'Dia'), h('th', { class: 'num' }, 'Fech. anterior'),
+        h('th', { class: 'num' }, 'Contra a máxima'), h('th', null, 'Faixa de 52 semanas'), h('th', { class: 'num' }, 'Giro médio'), h('th', null, 'Negócio'))),
+      h('tbody', null, rows.map(([tk, q]) => h('tr', null,
+        h('td', { class: 'tk' }, tk),
+        h('td', { class: 'num rep' }, F.num(q.px, 2)),
+        h('td', { class: 'num ' + (q.prev && q.px < q.prev ? 'neg' : 'calc') }, q.prev ? F.delta(q.px / q.prev - 1) : F.DASH),
+        h('td', { class: 'num rep' }, q.prev ? F.num(q.prev, 2) : F.DASH),
+        h('td', { class: 'num ' + (q.hi && q.px < q.hi ? 'neg' : 'calc') }, q.hi ? F.delta(q.px / q.hi - 1) : F.DASH),
+        h('td', null, range(q)),
+        h('td', { class: 'num calc', title: 'Quantidade média negociada por dia vezes o último preço' }, q.volavg ? F.brl(q.volavg * q.px, false) : F.DASH),
+        h('td', { class: 'muted' }, F.dhm(q.t))))));
+    return block({ title: 'Pregão', unit: 'R$ por ação', flush: true, scrollX: true, body: table,
+      foot: `Fonte: Google Finance, pela sua planilha${S.live.delay ? `; atraso de ${S.live.delay} minutos` : ''}. Giro médio em R$ por dia: a quantidade média que a fonte informa vezes o último preço.` });
+  }
+
   /** Do valor de mercado ao valor da firma, com as cotações editáveis. */
   function bridge() {
     if (!e.tks.length) return null;
@@ -285,11 +313,13 @@ export async function mount(el, ctx, route) {
     const cls = new Map((cad.tickers || []).map((t) => [t[0], t[1]]));
     const lines = v ? v.recipe.map(([tk, mult]) => ({ tk, mult })) : e.tks.slice(0, 3).map((tk) => ({ tk, mult: null }));
     const cell = (tk) => {
-      const q = S.quote(e, tk), cvm = e.cot?.find((c) => c[0] === tk)?.[2];
-      const inp = h('input', { class: 'cellin', inputmode: 'decimal', value: q ? F.num(q.px, 2) : '', placeholder: cvm != null ? F.num(cvm, 2) : 'digite', 'aria-label': `Cotação de ${tk}, em reais por ação` });
+      const q = S.quote(e, tk), base = S.baseQuote(e, tk)?.px;
+      const inp = h('input', { class: 'cellin', inputmode: 'decimal', value: q ? F.num(q.px, 2) : '', placeholder: base != null ? F.num(base, 2) : 'digite',
+        title: q?.src === 'live' ? `Último negócio de ${F.dhm(q.t)}` : q?.src === 'cvm' ? `Fechamento de ${F.date(q.dt)}` : q ? 'Cotação digitada por você' : 'Sem cotação: digite',
+        'aria-label': `Cotação de ${tk}, em reais por ação` });
       inp.addEventListener('change', () => {
         const x = F.parse(inp.value);
-        if (x == null || x <= 0 || (cvm != null && Math.abs(x - cvm) < 0.005)) precos.remove(tk);
+        if (x == null || x <= 0 || (base != null && Math.abs(x - base) < 0.005)) precos.remove(tk);
         else precos.put(tk, { px: x, em: new Date().toISOString().slice(0, 10) });
       });
       inp.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') inp.blur(); });
@@ -299,7 +329,8 @@ export async function mount(el, ctx, route) {
       h('th', { class: 'lbl', scope: 'row', colspan: o.span ? null : 3 }, label), o.span || null,
       h('td', { class: 'num ' + (F.ok(value) && value < 0 ? 'neg' : o.rep ? 'rep' : 'calc') }, kind === 'mult' ? F.mult(value) : F.money(value)));
     const rows = lines.map(({ tk, mult }) => h('tr', null,
-      h('th', { class: 'lbl', scope: 'row' }, h('span', { class: 'tk' }, tk), ' ', h('span', { class: 'muted' }, cls.get(tk) || '')),
+      h('th', { class: 'lbl', scope: 'row' }, h('span', { class: 'tk' }, tk), ' ', h('span', { class: 'muted' }, cls.get(tk) || ''),
+        S.dayChange(tk) != null && !S.overrides.has(tk) ? h('span', { class: 'daychg ' + (S.dayChange(tk) < 0 ? 'neg' : 'calc'), title: 'Variação do dia, contra o fechamento anterior' }, F.delta(S.dayChange(tk))) : null),
       h('td', { class: 'num calc', title: 'Ações consideradas, sem as mantidas em tesouraria' }, mult != null ? F.int(Math.round(mult)) : F.DASH),
       h('td', { style: { padding: 0 } }, cell(tk)),
       h('td', { class: 'num calc' }, mult != null && S.quote(e, tk) ? F.money((S.quote(e, tk).px * mult) / 1e3) : F.DASH)));
@@ -316,7 +347,12 @@ export async function mount(el, ctx, route) {
       h('colgroup', null, h('col'), h('col', { style: { width: '112px' } }), h('col', { style: { width: '84px' } }), h('col', { style: { width: '104px' } })),
       h('thead', null, h('tr', null, h('th', { scope: 'col' }, 'Classe'), h('th', { class: 'num', scope: 'col' }, 'Ações'), h('th', { class: 'num', scope: 'col' }, 'Cotação (R$)'), h('th', { class: 'num', scope: 'col' }, 'Valor'))),
       h('tbody', null, rows));
-    const dtq = v && !v.manual ? `Cotações de fechamento de ${F.date(v.dt)} (CVM, carteiras de fundos). ` : v ? 'Com cotação digitada por você. ' : 'A CVM não tem cotação recente desta ação: poucos fundos a carregam. Digite a cotação para calcular. ';
+    const dtq = !v ? (L.state.phase === 'on' ? 'Sem negócio recente na planilha de cotações e sem fechamento na CVM. Digite a cotação para calcular. '
+      : 'A CVM não tem cotação recente desta ação: poucos fundos a carregam. Ligue as cotações do dia ou digite a cotação para calcular. ')
+      : v.manual ? 'Com cotação digitada por você. '
+        : v.src === 'live' ? `Último negócio de ${F.dhm(v.t)}${S.live.delay ? `, com atraso de ${S.live.delay} minutos` : ''} (Google Finance, pela sua planilha). `
+          : v.src === 'misto' ? `Parte das classes pelo pregão do dia, parte pelo fechamento de ${F.date(v.dt)} da CVM. `
+            : `Cotações de fechamento de ${F.date(v.dt)} (CVM, carteiras de fundos). `;
     return block({
       title: 'Do valor de mercado ao valor da firma', unit: F.unitLabel(), flush: true, scrollX: true, body: table,
       foot: dtq + 'Células amarelas aceitam outra cotação e recalculam tudo. Ações conforme o formulário de referência'
@@ -379,6 +415,7 @@ export async function mount(el, ctx, route) {
       h('div', { class: 'small faint', style: { padding: '5px 12px 6px', borderBottom: '1px solid var(--grid)' } },
         `Resultado dos ${baseTxt}; balanço de ${F.date(e.dt)}. `, cad.consol === 'con' ? 'Demonstrações consolidadas.' : 'Demonstrações individuais.'),
       noFin ? note('Esta companhia não tem demonstrações financeiras na base da CVM desde 2010.') : null,
+      pregao(),
       h('div', { class: 'cells c2' }, noFin ? null : chartHistory(), about()),
       h('div', { class: 'cells c11' }, chartPrice(), noFin ? null : chartMargins()),
       h('div', { class: 'cells c11' }, bridge(), noFin ? null : chartQuarters()),

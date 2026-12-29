@@ -1,7 +1,8 @@
 // Casca do terminal: rotas por hash, abas, barra de comando e barra de status.
-import { h, set, add, icon, toast, closePop } from './ui.js';
+import { h, set, add, icon, toast, closePop, popover } from './ui.js';
 import * as F from './fmt.js';
 import * as S from './store.js';
+import * as L from './live.js';
 import { list } from './caps.js';
 
 const MODULES = [
@@ -67,6 +68,8 @@ const ctx = {
   toast,
   /** Guarda abas e conjunto de comps (entre recargas e entre versões da página). */
   save() { snapshot(); },
+  /** Abre o painel de cotações (origem, horário, ligar e desligar as do dia). */
+  quotes() { openQuotes(); },
 };
 
 async function route() {
@@ -83,6 +86,7 @@ async function route() {
   if (v) {
     nbox.textContent = v.code;
     try { v.api?.onRoute?.(r); } catch (e) { console.error(e); }
+    if (v.stale) { v.stale = false; redraw(v); }
     v.api?.onShow?.();
     return;
   }
@@ -142,11 +146,106 @@ function drawTabs() {
 
 /* ------------------------------------------------------------------ barra de status */
 
+let coverage = null; // datas de cobertura dos arquivos (meta.json)
+const quoteBtn = h('button', { type: 'button', class: 'qstat', 'aria-haspopup': 'dialog', 'aria-expanded': 'false' });
+
+/** Rótulo curto do estado das cotações, para a barra de status. */
+function quoteLabel() {
+  const st = L.state, lv = S.live;
+  if (st.phase === 'on' && lv.last != null) {
+    return { tone: st.warn ? 'warn' : 'on', text: `Cotações ${F.dhm(lv.last)}`, hint: lv.delay ? `atraso de ${lv.delay} min` : '' };
+  }
+  if (st.phase === 'starting') return { tone: 'wait', text: 'Lendo cotações…', hint: '' };
+  if (st.phase === 'error') return { tone: 'bad', text: 'Cotações do dia: ver aviso', hint: '' };
+  const base = coverage?.cotacao ? `Cotações de ${F.date(coverage.cotacao)}` : 'Cotações';
+  return { tone: 'off', text: base, hint: st.phase === 'off' ? 'ligar as do dia' : '' };
+}
+function paintQuote() {
+  const q = quoteLabel();
+  set(quoteBtn, h('i', { class: 'qdot ' + q.tone, 'aria-hidden': 'true' }), q.text, q.hint ? h('span', { class: 'qhint' }, q.hint) : null);
+  quoteBtn.title = L.state.phase === 'on' ? 'Cotações do dia ligadas: ver origem, horário e opções' : 'De onde vêm as cotações e como ligar as do dia';
+}
+
+function quotePop(pop, close) {
+  const st = L.state, lv = S.live;
+  const body = h('div', { class: 'qpop' });
+  const inp = h('input', { class: 'cellin', type: 'text', spellcheck: 'false', autocomplete: 'off', placeholder: 'Link da planilha do Google',
+    value: st.planilha ? `https://docs.google.com/spreadsheets/d/${st.planilha}` : '', 'aria-label': 'Link da planilha de cotações' });
+  const go = async (fn) => { close(); await fn(); };
+  const lines = [];
+  if (st.phase === 'unavailable') {
+    lines.push(h('p', null, coverage?.cotacao ? `Em uso: fechamento de ${F.date(coverage.cotacao)}, calculado das carteiras de fundos que a CVM publica. ` : '',
+      'As cotações do dia dependem do conector Google Sheets e só funcionam com o terminal aberto no claude.ai, na sua conta. Aqui você ainda pode digitar a cotação nas células amarelas.'));
+  } else if (st.phase === 'on') {
+    const n = lv.rows.size, hoje = lv.last != null ? [...lv.rows.values()].filter((q) => q.d === F.spDay(lv.last)).length : 0;
+    lines.push(h('p', null, h('b', null, `Último negócio lido: ${F.dhm(lv.last)}.`), ` ${F.int(n)} códigos com preço, ${F.int(hoje)} negociados nesse pregão.`,
+      lv.delay ? ` A fonte informa atraso de ${lv.delay} minutos.` : '', lv.at ? ` Leitura feita às ${F.hm(lv.at)}; a página relê a cada minuto.` : ''));
+    if (st.warn) lines.push(h('p', { class: 'qwarn' }, st.warn));
+  } else if (st.phase === 'error') {
+    lines.push(h('p', { class: 'qwarn' }, st.error?.text || 'Não foi possível ler a planilha.'));
+  } else {
+    lines.push(h('p', null, coverage?.cotacao ? `Em uso: fechamento de ${F.date(coverage.cotacao)} (CVM, carteiras de fundos). ` : '',
+      'Ligue para trazer o último negócio de cada ação da B3, com atraso de 15 minutos, e recalcular valor de mercado, valor da firma e múltiplos em todas as páginas.'));
+  }
+  if (st.phase !== 'unavailable') {
+    lines.push(h('label', { class: 'qfield' }, h('span', null, 'Planilha'), inp));
+    const acts = [];
+    if (st.phase === 'on') {
+      acts.push(h('button', { class: 'btn', type: 'button', onclick: () => go(() => L.refreshNow()) }, 'Atualizar agora'),
+        h('button', { class: 'btn', type: 'button', onclick: () => go(() => L.turnOn(inp.value)) }, 'Trocar planilha'),
+        h('button', { class: 'btn', type: 'button', onclick: () => go(async () => L.turnOff()) }, 'Desligar'));
+    } else {
+      acts.push(h('button', { class: 'btn on', type: 'button', disabled: st.phase === 'starting', onclick: () => go(() => L.turnOn(inp.value)) },
+        st.phase === 'error' ? 'Tentar de novo' : 'Ligar cotações do dia'));
+    }
+    lines.push(h('div', { class: 'qacts' }, acts));
+    inp.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') go(() => L.turnOn(inp.value)); });
+    lines.push(h('p', { class: 'qsmall' }, 'A leitura usa a sua conta Google, pelo conector Google Sheets, e pede a sua autorização na primeira vez. A planilha traz os preços com a função GOOGLEFINANCE: é referência com atraso, não cotação em tempo real nem licença de dados de mercado. ',
+      h('a', { href: '#fontes-cotacoes', onclick: () => close() }, 'Como montar a planilha e o que cada fonte cobre')));
+  }
+  set(body, h('h3', null, 'Cotações'), lines);
+  pop.classList.add('wide');
+  pop.append(body);
+}
+quoteBtn.addEventListener('click', () => popover(quoteBtn, quotePop));
+
+/** Abre o painel de cotações a partir de qualquer página (botão "Ligar cotações do dia"). */
+function openQuotes() { quoteBtn.scrollIntoView({ block: 'nearest', inline: 'nearest' }); popover(quoteBtn, quotePop); }
+
+// Cotação nova: só as páginas que mostram valor de mercado são redesenhadas. A que está à vista, na hora (salvo se
+// você estiver digitando ou com um menu aberto), mantendo a rolagem; as outras, quando voltarem a ser abertas.
+const QUOTED = new Set(['monitor', 'screener', 'comps', 'empresa', 'compradores']);
+let quoteTimer = null;
+function typing() {
+  const a = document.activeElement;
+  return !!a && sheet.contains(a) && (/^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName) || a.isContentEditable);
+}
+function redraw(v) {
+  const keep = [...v.el.querySelectorAll('.scroll')].map((n) => [n, n.scrollTop]);
+  try { v.api?.refresh?.(); } catch (e) { console.error(e); }
+  for (const [n, top] of keep) if (n.isConnected && top) n.scrollTop = top;
+}
+function refreshForQuotes() {
+  clearTimeout(quoteTimer);
+  const here = state.current?.key;
+  for (const [key, v] of state.mounted) if (key !== here && QUOTED.has(key.split('-')[0])) v.stale = true;
+  const cur = here && QUOTED.has(state.current.mod) ? state.mounted.get(here) : null;
+  if (!cur || !cur.api) return;
+  if (typing() || document.querySelector('.pop')) {
+    cur.stale = true;
+    quoteTimer = setTimeout(() => { if (cur.stale && state.current?.key === here) { cur.stale = false; refreshForQuotes(); } }, 4000);
+    return;
+  }
+  cur.stale = false;
+  redraw(cur);
+}
+
 async function drawStatus() {
   const el = $('status');
   let cov = '';
   try {
     const m = await S.meta();
+    coverage = m.cobertura;
     cov = `CVM até ${F.quarter(m.cobertura.ultimo_trimestre)}`;
   } catch { cov = 'Dados não carregados'; }
   const unit = h('button', { type: 'button', title: 'Trocar a unidade monetária das tabelas' }, F.unitShort());
@@ -157,9 +256,11 @@ async function drawStatus() {
     for (const v of state.mounted.values()) { try { v.api?.refresh?.(); } catch (e) { console.error(e); } }
     snapshot();
   });
+  paintQuote();
   set(el,
     h('span', { class: 'opt legendkey', title: 'Convenção de cores dos números' },
       h('b', { class: 'rep' }, 'Reportado'), h('b', { class: 'calc' }, 'Calculado'), h('b', { style: { color: 'var(--link)' } }, 'Vínculo')),
+    quoteBtn,
     unit,
     h('a', { href: '#fontes', class: 'opt', style: { color: 'inherit' } }, cov));
 }
@@ -314,6 +415,13 @@ function start(saved) {
     S.revalue(idx);
     for (const v of state.mounted.values()) { try { v.api?.refresh?.(); } catch (e) { console.error(e); } }
   });
+  // Cotações do dia: cada leitura recalcula valor de mercado e múltiplos.
+  L.subscribe((why) => {
+    paintQuote();
+    if (why === 'error' && L.state.error?.text) toast(L.state.error.text);
+    if (why === 'data' || why === 'off' || why === 'error') refreshForQuotes();
+  });
+  L.init();
   window.addEventListener('hashchange', route);
   route();
 }

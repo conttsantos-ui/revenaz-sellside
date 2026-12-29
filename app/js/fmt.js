@@ -165,3 +165,20 @@ export function stats(values) {
   };
   return { n: v.length, min: v[0], q1: q(0.25), med: q(0.5), mean: v.reduce((s, x) => s + x, 0) / v.length, q3: q(0.75), max: v[v.length - 1] };
 }
+
+/* ------------------------------------------------------------------ instantes (cotações do dia), no fuso de São Paulo */
+
+const SP = 'America/Sao_Paulo';
+const HM = new Intl.DateTimeFormat('pt-BR', { timeZone: SP, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+const DM = new Intl.DateTimeFormat('pt-BR', { timeZone: SP, day: '2-digit', month: '2-digit' });
+const YMD = new Intl.DateTimeFormat('en-CA', { timeZone: SP, year: 'numeric', month: '2-digit', day: '2-digit' });
+
+/** Hora e minuto: 17:13. */
+export const hm = (ms) => (ok(ms) ? HM.format(new Date(ms)) : DASH);
+/** Dia (aaaa-mm-dd) em São Paulo. */
+export const spDay = (ms) => (ok(ms) ? YMD.format(new Date(ms)) : null);
+/** Dia e hora curtos: "hoje 17:13" quando o instante é de hoje, senão "29/12 17:13". */
+export function dhm(ms) {
+  if (!ok(ms)) return DASH;
+  return (spDay(ms) === spDay(Date.now()) ? 'hoje' : DM.format(new Date(ms))) + ' ' + hm(ms);
+}

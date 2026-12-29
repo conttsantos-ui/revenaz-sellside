@@ -2,6 +2,7 @@
 import { h, set, C, Table, multiFilter, rangeFilter, segmented, toggle, icon, debounce } from '../ui.js';
 import * as F from '../fmt.js';
 import * as S from '../store.js';
+import * as L from '../live.js';
 import { exportButtons } from '../caps.js';
 
 export const CTRL = {
@@ -30,7 +31,6 @@ export async function mount(el, ctx) {
       width: 232,
       cell: (e) => [h('a', { href: `#empresa-${e.cd}`, title: e.razao }, e.nome), e.sit !== 'A' ? h('span', { class: 'sub2' }, e.sit === 'C' ? 'cancelada' : 'suspensa') : null],
     }),
-    tk: C.text('tk', 'Código', (e) => e.tks[0] || '', { width: 68, cls: () => 'tk' }),
     setor: C.text('setor', 'Setor', (e) => e.setor, { width: 178 }),
     uf: C.text('uf', 'UF', (e) => e.uf, { width: 40 }),
     rec: C.money('rec', 'Receita', (e) => e.rec, { rep: true, title: 'Receita líquida dos últimos doze meses (ou do último exercício)' }),
@@ -50,9 +50,14 @@ export async function mount(el, ctx) {
     alav: C.lev('alav', 'DL/EBITDA', (e) => e.alav, { width: 78 }),
     pl: C.money('pl', 'Patr. líq.', (e) => e.pl, { rep: true }),
     roe: C.pct('roe', 'ROE', (e) => e.roe, { width: 64, title: 'Lucro do controlador sobre o patrimônio do controlador no fim do período' }),
-    px: { id: 'px', label: 'Cotação', align: 'r', width: 76, kind: 'int', rep: true, title: 'Fechamento do último mês disponível (CVM, carteiras de fundos), em R$ por ação',
-      get: (e) => (e.tks[0] ? S.quote(e, e.tks[0])?.px ?? null : null),
-      text: (e) => { const q = e.tks[0] && S.quote(e, e.tks[0]); return q ? F.num(q.px, 2) : F.DASH; }, cls: () => 'rep' },
+    tk: C.text('tk', 'Código', (e) => S.mainTicker(e) || '', { width: 68, cls: () => 'tk' }),
+    px: { id: 'px', label: 'Cotação', align: 'r', width: 76, kind: 'int', rep: true, title: 'Em R$ por ação: último negócio do dia, se as cotações do dia estiverem ligadas; senão, fechamento do último mês (CVM, carteiras de fundos)',
+      get: (e) => { const tk = S.mainTicker(e); return tk ? S.quote(e, tk)?.px ?? null : null; },
+      text: (e) => { const tk = S.mainTicker(e), q = tk && S.quote(e, tk); return q ? F.num(q.px, 2) : F.DASH; }, cls: () => 'rep' },
+    dia: C.pct('dia', 'Dia', (e) => { const tk = S.mainTicker(e); return tk ? S.dayChange(tk) : null; }, { width: 64, title: 'Variação do dia contra o fechamento anterior (só com as cotações do dia ligadas)' }),
+    giro: { id: 'giro', label: 'Giro médio', align: 'r', width: 92, kind: 'int', title: 'Giro médio diário em R$: quantidade média negociada vezes o último preço (só com as cotações do dia ligadas)',
+      get: (e) => { const q = S.live.rows.get(S.mainTicker(e)); return q && q.volavg ? q.volavg * q.px : null; },
+      text: (e) => { const q = S.live.rows.get(S.mainTicker(e)); return q && q.volavg ? F.brl(q.volavg * q.px, false) : F.DASH; }, cls: () => 'calc' },
     cap: C.money('cap', 'Valor de mercado', (e) => e.v?.cap ?? null, { width: 112, title: 'Cotação × ações de cada classe, sem as ações em tesouraria' }),
     ev: C.money('ev', 'Valor da firma', (e) => e.v?.ev ?? null, { width: 100, title: 'Valor de mercado + dívida líquida + participação de não controladores' }),
     evrec: C.mult('evrec', 'EV/Receita', (e) => e.v?.evrec ?? null, { width: 80 }),
@@ -67,7 +72,7 @@ export async function mount(el, ctx) {
   const pick = (...ids) => ids.map((id) => col[id]);
   const VIEWS = {
     res: pick('nome', 'tk', 'setor', 'uf', 'rec', 'g', 'cagr', 'mb', 'ebitda', 'me', 'll', 'ml', 'alav', 'roe', 'base', 'add'),
-    mkt: pick('nome', 'tk', 'setor', 'px', 'cap', 'ev', 'rec', 'ebitda', 'evrec', 'evebitda', 'pe', 'pvp', 'alav', 'base', 'add'),
+    mkt: pick('nome', 'tk', 'setor', 'px', 'dia', 'cap', 'ev', 'rec', 'ebitda', 'evrec', 'evebitda', 'pe', 'pvp', 'alav', 'giro', 'base', 'add'),
     bal: pick('nome', 'tk', 'setor', 'at', 'cx', 'db', 'dl', 'pl', 'alav', 'fco', 'capex', 'roe', 'base', 'add'),
   };
 
@@ -109,7 +114,7 @@ export async function mount(el, ctx) {
   const metaEl = h('span', { class: 'meta' });
   const paintMeta = () => {
     metaEl.textContent = `Indicadores dos últimos doze meses até ${F.quarter(meta.cobertura.ultimo_trimestre)}`
-      + (meta.cobertura.cotacao ? `, cotações de ${F.date(meta.cobertura.cotacao)}` : '') + `. Valores em ${F.unitLabel()}.`;
+      + (L.isOn() ? `, cotações do pregão (último negócio ${F.dhm(S.live.last)})` : meta.cobertura.cotacao ? `, cotações de ${F.date(meta.cobertura.cotacao)}` : '') + `. Valores em ${F.unitLabel()}.`;
   };
   paintMeta();
 
@@ -117,7 +122,7 @@ export async function mount(el, ctx) {
     h('header', { class: 'vh' },
       h('h1', null, 'Screener'), metaEl,
       h('div', { class: 'act' }, compsBtn, exportButtons(() => ({ matrix: table.matrix().map((r) => r.slice(0, -1)), kinds: table.kinds().slice(0, -1), name: 'Screener',
-        notes: [`Fonte: CVM (DFP, ITR e carteiras de fundos). Valores em ${F.unitLabel()}. Gerado pelo Revenaz Terminal em ${F.date(new Date().toISOString())}.`] })))),
+        notes: [`Fonte: CVM (DFP, ITR e carteiras de fundos). ${L.stamp(meta.cobertura)}. Valores em ${F.unitLabel()}. Gerado pelo Revenaz Terminal em ${F.date(new Date().toISOString())}.`] })))),
     h('div', { class: 'vtools' },
       search,
       multiFilter({ label: 'Setor', options: opt(cSet), selected: st.setores, onChange: apply }),

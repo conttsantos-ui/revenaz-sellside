@@ -170,6 +170,31 @@
   .legendkey { display: inline-flex; align-items: center; gap: 4px; }
   .legendkey b { font-weight: 600; }
   @media (max-width: 860px) { .status .opt { display: none; } .kbd { display: none; } .nbox { width: 78px; } }
+
+  /* cotações: estado na barra de status e painel */
+  .status .qstat { display: inline-flex; align-items: center; gap: 5px; }
+  .qdot { flex: 0 0 auto; width: 7px; height: 7px; border-radius: 50%; background: none; box-shadow: inset 0 0 0 1.5px var(--ink-3); }
+  .qdot.on { background: var(--sel); box-shadow: none; }
+  .qdot.warn { background: var(--warn-ink); box-shadow: none; }
+  .qdot.bad { background: var(--neg); box-shadow: none; }
+  .qdot.wait { background: var(--ink-3); box-shadow: none; animation: qpulse .9s ease-in-out infinite alternate; }
+  @keyframes qpulse { from { opacity: 1; } to { opacity: .25; } }
+  @media (prefers-reduced-motion: reduce) { .qdot.wait { animation: none; } }
+  .qhint { color: var(--link); }
+  @media (max-width: 620px) { .qhint { display: none; } }
+  .pop.wide { width: min(440px, calc(100vw - 24px)); max-width: none; max-height: min(78vh, 560px); padding: 0; }
+  .qpop { display: grid; gap: 10px; padding: 12px 14px 14px; font-size: 12.5px; line-height: 1.5; }
+  .qpop h3 { font-size: 13px; font-weight: 700; }
+  .qpop p { margin: 0; }
+  .qpop .qwarn { padding: 6px 8px; background: var(--warn-bg); color: var(--warn-ink); }
+  .qpop .qfield { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 8px; align-items: center; color: var(--ink-2); }
+  .qpop .qfield .cellin { height: 24px; text-align: left; }
+  .qpop .qacts { display: flex; flex-wrap: wrap; gap: 6px; }
+  .qpop .qsmall { font-size: 11.5px; color: var(--ink-2); }
+  .daychg { margin-left: 6px; font-size: 11px; font-weight: 500; font-variant-numeric: tabular-nums; }
+  .rng { display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--ink-2); font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .rng i { position: relative; display: inline-block; width: 72px; height: 4px; border-radius: 2px; background: var(--band-2); }
+  .rng b { position: absolute; top: -3px; width: 2px; height: 10px; margin-left: -1px; background: var(--ink); }
   @media (max-width: 560px) { .brand span { display: none; } .brand { padding: 0 8px 0 12px; } .fx { display: none; } }
 }
 

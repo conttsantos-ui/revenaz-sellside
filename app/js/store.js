@@ -1,5 +1,6 @@
 // Acesso aos arquivos estáticos de app/data. Tudo é carregado sob demanda e fica em memória.
 import { norm, digits, ok, title } from './fmt.js';
+import { classOf, capRecipe } from './valor.js';
 
 const cache = new Map();
 
@@ -70,7 +71,6 @@ export function companies() {
       e.capexrec = ratio(e.capex, e.rec);
       e.circ = ok(e.acoes) ? e.acoes - (e.tes || 0) : null;
       e.k = norm(`${e.nome} ${e.razao} ${e.ali || ''}`);
-      e.v = valuation(e);
       e.kt = e.tks.map((t) => t.toLowerCase());
       e.kc = digits(e.cnpj);
       byCd.set(e.cd, e);
@@ -79,58 +79,103 @@ export function companies() {
       const raiz = e.kc.slice(0, 8);
       if (!byRaiz.has(raiz) || e.sit === 'A') byRaiz.set(raiz, e);
     }
+    for (const e of list) for (const c of e.cot || []) if (!lastCvm || c[3] > lastCvm) lastCvm = c[3];
+    for (const e of list) e.v = valuation(e);
     const setores = [...new Set(list.map((e) => e.setor).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'pt-BR'));
     return { list, byCd, byTicker, byCnpj, byRaiz, setores };
   }));
 }
 
-/** Cotações digitadas no terminal (código → R$ por ação). Têm precedência sobre as da CVM. */
+/** Cotações digitadas no terminal (código → R$ por ação). Têm precedência sobre todas as outras. */
 export const overrides = new Map();
 
-/** Cotação em uso para um código: { px, dt, manual } ou null. */
-export function quote(e, ticker) {
-  if (overrides.has(ticker)) return { px: overrides.get(ticker), dt: null, manual: true };
+/**
+ * Cotações do dia, lidas da planilha de quem abre a página (ver live.js). `rows` é um Map(código → { px, t, d, prev,
+ * vol, volavg, hi, lo, sh, eps }); vazio enquanto estão desligadas. `last` é o negócio mais recente entre todos os
+ * códigos, `delay` o atraso informado pela fonte (minutos) e `at` quando a leitura foi feita.
+ */
+export const live = { rows: new Map(), last: null, delay: null, calc: null, at: null };
+
+let lastCvm = null; // data do fechamento mais recente entre as cotações da CVM
+const LIVE_FRESH_MS = 7 * 864e5; // negócio a até uma semana do último pregão lido conta como cotação recente
+
+/** Cotação sem a digitada: a do dia, se ligada, ou a de fim de mês da CVM. */
+export function baseQuote(e, ticker) {
+  const l = live.rows.get(ticker);
+  if (l) return { px: l.px, dt: l.d, t: l.t, prev: l.prev, volavg: l.volavg, manual: false, src: 'live' };
   const q = e.cot && e.cot.find((c) => c[0] === ticker);
-  return q ? { px: q[2], dt: q[3], manual: false, fundos: q[4] } : null;
+  return q ? { px: q[2], dt: q[3], manual: false, fundos: q[4], src: 'cvm' } : null;
+}
+
+/** Cotação em uso para um código: { px, dt, manual, src: 'manual' | 'live' | 'cvm', ... } ou null. */
+export function quote(e, ticker) {
+  if (overrides.has(ticker)) return { px: overrides.get(ticker), dt: null, manual: true, src: 'manual' };
+  return baseQuote(e, ticker);
+}
+
+/** Variação do dia de um código (último negócio contra o fechamento anterior), só com a cotação do dia ligada. */
+export function dayChange(ticker) {
+  const l = live.rows.get(ticker);
+  return l && l.prev > 0 ? l.px / l.prev - 1 : null;
 }
 
 /**
  * Valor de mercado, valor da firma e múltiplos (valores em R$ mil).
- * Valor de mercado = Σ cotação × ações da classe (tesouraria fora), pela receita que o pipeline calcula.
- * Valor da firma = valor de mercado + dívida líquida + participação de não controladores; não se aplica a
- * bancos e seguradoras. Sem cotação da CVM, vale a digitada: uma classe por código, ou todas as ações pelo
- * único código informado (aproximação).
+ * Valor de mercado = Σ cotação × ações da classe, sem as ações em tesouraria; a receita (que código avalia que
+ * quantidade) é montada aqui com as cotações disponíveis no momento — digitada, do dia ou de fim de mês — pela
+ * mesma regra do pipeline (valor.js, capRecipe). Valor da firma = valor de mercado + dívida líquida + participação
+ * de não controladores; não se aplica a bancos e seguradoras.
  */
 export function valuation(e) {
-  let recipe = e.capr, approx = !!e.capx;
-  if (!recipe) {
-    const typed = e.tks.filter((t) => overrides.has(t));
-    if (!typed.length || !ok(e.acoes) || e.acoes <= 0) return null;
-    const f = ok(e.tes) && e.tes > 0 && e.tes < e.acoes ? 1 - e.tes / e.acoes : 1;
-    const on = typed.find((t) => /^.{4}3$/.test(t)), pn = typed.find((t) => /^.{4}[4-8]$/.test(t));
-    if (on && pn && e.q_on > 0 && e.q_pn > 0) recipe = [[on, e.q_on * f], [pn, e.q_pn * f]];
-    else if (on && !(e.q_pn > 0)) recipe = [[on, e.acoes * f]];
-    else { recipe = [[typed[0], e.acoes * f]]; approx = true; }
-  }
-  let cap = 0, dt = null, manual = false;
-  for (const [tk, mult] of recipe) {
+  if (!e.tks.length) return null;
+  const quotes = new Map(), used = new Map();
+  for (const tk of e.tks) {
+    const kind = classOf(tk);
+    if (kind === 'BDR') continue;
     const q = quote(e, tk);
-    if (!q || !ok(q.px) || q.px <= 0) return null;
-    if (q.manual) manual = true;
-    else if (!dt || q.dt < dt) dt = q.dt;
+    if (!q || !ok(q.px) || q.px <= 0) continue;
+    const fresh = q.src === 'manual' || (q.src === 'live' ? live.last != null && q.t >= live.last - LIVE_FRESH_MS : q.dt === lastCvm);
+    const weight = q.src === 'manual' ? 3e15 : q.src === 'live' ? 1e12 + (q.volavg || 0) * q.px : (q.fundos || 0);
+    quotes.set(tk, { kind, weight, fresh });
+    used.set(tk, q);
+  }
+  let r = quotes.size ? capRecipe(e.q_on, e.q_pn, e.acoes, e.tes, quotes, e.un) : null;
+  // A receita do pipeline conhece a composição das units; vale quando a montada aqui é só aproximação.
+  if (e.capr && (!r || r.approx) && e.capr.every(([tk]) => used.has(tk))) r = { recipe: e.capr, approx: !!e.capx };
+  if (!r) return null;
+  let cap = 0, dt = null, t = null, manual = false, nLive = 0;
+  for (const [tk, mult] of r.recipe) {
+    const q = used.get(tk);
+    if (!q) return null;
+    if (q.src === 'manual') manual = true;
+    else {
+      if (!dt || q.dt < dt) dt = q.dt;
+      if (q.src === 'live') { nLive++; if (t == null || q.t < t) t = q.t; }
+    }
     cap += q.px * mult;
   }
   cap /= 1e3;
+  const src = manual ? 'manual' : nLive === r.recipe.length ? 'live' : nLive ? 'misto' : 'cvm';
   const ev = e.tpl === 'g' && ok(e.dl) ? cap + e.dl + (e.mino || 0) : null;
   const over = (a, b) => (a != null && ok(b) && b > 0 ? a / b : null);
   return {
-    cap, ev, dt, manual, approx, recipe,
+    cap, ev, dt, t: src === 'live' ? t : null, manual, src, approx: r.approx, recipe: r.recipe,
     evrec: over(ev, e.rec), evebitda: over(ev, e.ebitda), evebit: over(ev, e.ebit),
     pl: over(cap, e.llc), pvp: over(cap, e.plc),
   };
 }
 
-/** Recalcula os múltiplos depois de mudar cotações digitadas. */
+/**
+ * Código que representa a companhia nas tabelas: o primeiro da lista de códigos (o mais carregado pelos fundos) que
+ * entra na conta do valor de mercado; sem valor de mercado, o primeiro da lista.
+ */
+export function mainTicker(e) {
+  const recipe = e.v?.recipe;
+  if (recipe) return e.tks.find((tk) => recipe.some(([r]) => r === tk)) || recipe[0][0];
+  return e.tks[0] || null;
+}
+
+/** Recalcula os múltiplos depois de mudar cotações (digitadas ou do dia). */
 export function revalue(idx, cds) {
   for (const e of cds ? cds.map((cd) => idx.byCd.get(cd)).filter(Boolean) : idx.list) e.v = valuation(e);
 }
