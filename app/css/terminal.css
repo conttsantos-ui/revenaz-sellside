@@ -285,6 +285,9 @@
   .kpi .v.rep { color: var(--rep); }
   .kpi .v.calc { color: var(--calc); }
   .kpi .d { font-size: 11px; color: var(--ink-2); margin-top: 1px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+  /* dez indicadores em duas linhas de cinco (Macro): a de cima é mercado, a de baixo é economia e crédito */
+  .kpis.k5 { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+  @media (max-width: 860px) { .kpis.k5 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 
   /* tabelas */
   .t { width: 100%; font-size: 12px; font-stretch: 93%; }

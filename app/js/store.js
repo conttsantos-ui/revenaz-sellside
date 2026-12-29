@@ -272,9 +272,18 @@ export function offers() {
 /* ------------------------------------------------------------------ macro e BNDES */
 
 let macroP;
-/** Séries macroeconômicas: {series: [{id, nome, unidade, grupo, freq, fonte, pontos: [[aaaa-mm, valor]]}], byId, taxas}. */
+/**
+ * Séries macroeconômicas: {series: [{id, nome, unidade, grupo, freq, fonte, pontos: [[aaaa-mm, valor]], ult?: [aaaa-mm-dd, valor]}],
+ * byId, taxas, correntes}. `correntes` são os valores do dia: a última observação das séries diárias do Banco Central
+ * (Selic, CDI, dólar, euro) ou, se elas não foram carregadas, as taxas da BrasilAPI.
+ */
 export function macro() {
-  return (macroP ??= load('macro').then((m) => ({ series: m.series, byId: new Map(m.series.map((x) => [x.id, x])), taxas: m.taxas || [] })));
+  return (macroP ??= load('macro').then((m) => {
+    const taxas = m.taxas || [];
+    let correntes = m.series.filter((x) => x.ult).map((x) => ({ id: x.id, nome: x.nome, unidade: x.unidade, valor: x.ult[1], em: x.ult[0], fonte: x.fonte }));
+    if (!correntes.length) correntes = taxas.map((t) => ({ id: String(t.nome).toLowerCase(), nome: t.nome, unidade: '% a.a.', valor: t.valor, em: t.em, fonte: 'BrasilAPI' }));
+    return { series: m.series, byId: new Map(m.series.map((x) => [x.id, x])), taxas, correntes };
+  }));
 }
 
 let bndesP;

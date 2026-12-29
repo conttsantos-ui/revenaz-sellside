@@ -21,7 +21,7 @@ preto, e cada bloco diz de onde veio.
 | Ofertas | Emissões registradas e ranking de coordenadores | CVM |
 | Privadas | Cerca de 109 mil empresas fechadas: atividade, capital, filiais, sócios, lucro real, BNDES, CADE | Receita Federal, BNDES, CADE |
 | Compradores | Lista de potenciais compradores por mandato, com sugestões de abertas, fechadas, fundos e de quem já comprou no setor | todas |
-| Macro | Inflação, PIB, atividade, desemprego e taxas correntes | IBGE, BrasilAPI |
+| Macro | Juros, câmbio, crédito e investimento direto; inflação, PIB, atividade e desemprego | Banco Central, IBGE |
 | Copiloto | Perguntas em português respondidas com os dados do terminal | — |
 
 Cada companhia aberta tem uma ficha (demonstrações desde 2010, acionistas, administração, grupo,
@@ -81,11 +81,16 @@ abertos do CADE quando ela muda; `RVZ_RFB_CONNECTIONS` limita as conexões à Re
 | Receita Federal | Cadastro do CNPJ (empresas, estabelecimentos, sócios) e relação de empresas no lucro real |
 | BNDES, Dados Abertos | Financiamentos diretos e indiretos não automáticos; carteira da BNDESPar |
 | IBGE, SIDRA | Séries de preços, atividade e trabalho |
-| BrasilAPI | Selic, CDI e IPCA correntes |
+| Banco Central, SGS | Meta da Selic, CDI, dólar e euro (PTAX), juros e inadimplência do crédito, investimento direto no país |
+| BrasilAPI | Selic e CDI correntes, só quando o Banco Central não responde |
 
 O pipeline baixa uma coisa de cada vez de cada fonte, com intervalo entre pedidos ao SEI do CADE e no
 máximo três conexões à Receita, e para quando a fonte recusa. Não usa rota que exija captcha nem se
 faz passar por navegador.
+
+Em rede restrita, o pipeline precisa alcançar só estes endereços: `dados.cvm.gov.br`,
+`arquivos.receitafederal.gov.br`, `sei.cade.gov.br`, `cdn.cade.gov.br`, `dadosabertos.bndes.gov.br`,
+`apisidra.ibge.gov.br`, `api.bcb.gov.br` e `brasilapi.com.br`.
 
 ## O que não tem, e por quê
 
@@ -97,8 +102,8 @@ faz passar por navegador.
   fundo consta como sócio na Receita ou como acionista no formulário de referência.
 - **Demonstrações de empresas fechadas.** O que há delas é cadastro, regime de tributação e
   financiamentos do BNDES. Capital social é declaratório e não mede tamanho.
-- **Juros e câmbio em série.** A fonte natural é o Banco Central (SGS); o módulo `macro` está pronto
-  para recebê-la.
+- **Curva de juros e câmbio durante o dia.** Juros e câmbio são os do Banco Central: o valor do último
+  dia e, nas séries, o do fim de cada mês. Não há juros futuros nem expectativas de mercado.
 - **EBITDA ajustado.** O EBITDA é o reportado (EBIT mais depreciação e amortização), sem ajuste por
   itens não recorrentes.
 

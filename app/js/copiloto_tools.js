@@ -222,13 +222,14 @@ export async function buildTools(ctx, trace) {
 
   tools.push({
     name: 'indicadores_macro',
-    description: 'Cenário macroeconômico do Brasil: Selic e CDI correntes e as séries do IBGE (IPCA, PIB, produção industrial, varejo, serviços, desocupação) com o último valor, o anterior e o de um ano antes.',
+    description: 'Cenário macroeconômico do Brasil. Valores do dia: meta da Selic, CDI, dólar e euro (PTAX), do Banco Central. Séries mensais ou trimestrais com o último valor, o anterior e o de um ano antes: Selic, CDI, câmbio, juros e inadimplência do crédito a empresas, investimento direto no país, IPCA, PIB, produção industrial, varejo, serviços e desocupação.',
     async execute() {
       const m = await S.macro();
       const at = (s, back) => { const p = s.pontos[s.pontos.length - 1 - back]; return p ? { periodo: p[0], valor: p[1] } : null; };
       trace('indicadores macro');
-      return { taxas_correntes_pct_ao_ano: m.taxas.map((t) => ({ nome: t.nome, valor: t.valor, em: t.em })),
-        series: m.series.map((s) => compact({ indicador: s.nome, unidade: s.unidade, ultimo: at(s, 0), anterior: at(s, 1), um_ano_antes: at(s, s.freq === 'T' ? 4 : 12) })) };
+      return { valores_do_dia: m.correntes.map((c) => ({ indicador: c.nome, unidade: c.unidade, valor: c.valor, em: c.em, fonte: c.fonte })),
+        nota: 'Séries do Banco Central aparecem pelo valor do fim de cada mês; a soma de 12 meses do investimento direto é cálculo do terminal.',
+        series: m.series.map((s) => compact({ indicador: s.nome, unidade: s.unidade, fonte: s.fonte, ultimo: at(s, 0), anterior: at(s, 1), um_ano_antes: at(s, s.freq === 'T' ? 4 : 12) })) };
     },
   });
 
@@ -334,7 +335,8 @@ export async function digest(question) {
   }
   try {
     const m = await S.macro();
-    out.macro = { taxas: m.taxas.map((t) => `${t.nome} ${t.valor}%`), series: m.series.filter((s) => ['ipca_12m', 'pib_4t', 'desemprego'].includes(s.id)).map((s) => `${s.nome}: ${s.pontos[s.pontos.length - 1][1]} (${s.pontos[s.pontos.length - 1][0]})`) };
+    out.macro = { valores_do_dia: m.correntes.map((c) => `${c.nome}: ${c.valor} ${c.unidade} (${c.em})`),
+      series: m.series.filter((s) => ['ipca_12m', 'pib_4t', 'desemprego', 'juros_pj'].includes(s.id)).map((s) => `${s.nome}: ${s.pontos[s.pontos.length - 1][1]} ${s.unidade} (${s.pontos[s.pontos.length - 1][0]})`) };
   } catch { /* sem macro */ }
   out.unidade = 'R$ milhões';
   return out;

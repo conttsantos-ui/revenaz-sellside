@@ -14,7 +14,7 @@ Arquivos
 ``ofertas.json``         ofertas públicas e ranking de coordenadores
 ``deals.json``           atos de concentração do CADE (se carregados)
 ``privadas/*.json``      universo de empresas privadas da Receita (se carregado)
-``macro.json``           séries macroeconômicas do IBGE (se carregadas)
+``macro.json``           séries macroeconômicas do IBGE e do Banco Central (se carregadas)
 """
 from __future__ import annotations
 
@@ -540,6 +540,14 @@ def run(con: duckdb.DuckDBPyConnection, only: list[str] | None = None) -> None:
         "rfb": rfb_mes.read_text(encoding="utf-8").strip() if has(con, "privada") and rfb_mes.exists() else None,
         "cade": _clean(con.execute("SELECT max(dt) FROM deal").fetchone()[0]) if has(con, "deal") else None,
         "bndes": _clean(con.execute("SELECT max(dt) FROM bndes_operacao").fetchone()[0]) if has(con, "bndes_operacao") else None,
+        # dia da última PTAX carregada: é até onde vão os valores do dia da aba Macro
+        "cambio": (_clean(con.execute("SELECT max(dt) FROM macro_ultimo WHERE id = 'dolar'").fetchone()[0])
+                   if has(con, "macro_ultimo") else None),
+    }
+    # A lista de fontes só cita o Banco Central e a BrasilAPI quando esta base usa dados deles.
+    usadas = {
+        "bcb": has(con, "macro_ultimo") and con.execute("SELECT count(*) FROM macro_ultimo").fetchone()[0] > 0,
+        "brasilapi": has(con, "macro_taxa") and con.execute("SELECT count(*) FROM macro_taxa").fetchone()[0] > 0,
     }
     meta = {
         "gerado_em": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
@@ -553,7 +561,7 @@ def run(con: duckdb.DuckDBPyConnection, only: list[str] | None = None) -> None:
             "detentores": _clean(mercado_dt[1]),
             **{k: v for k, v in extras.items() if v},
         },
-        "fontes": FONTES,
+        "fontes": [f for f in FONTES if usadas.get(f["id"], True)],
     }
     dump("meta.json", meta)
     total = sum(p.stat().st_size for p in OUT.rglob("*.json"))
@@ -581,7 +589,11 @@ FONTES = [
     {"id": "ibge", "nome": "IBGE — SIDRA",
      "url": "https://sidra.ibge.gov.br/",
      "uso": "Inflação, PIB, produção industrial, comércio, serviços e desemprego, em séries."},
+    {"id": "bcb", "nome": "Banco Central — séries temporais (SGS)",
+     "url": "https://dadosabertos.bcb.gov.br/",
+     "uso": "Meta da Selic, CDI, dólar e euro (PTAX de venda), juros e inadimplência do crédito e investimento "
+            "direto no país: séries mensais desde 2010 e, nas diárias, o valor do último dia."},
     {"id": "brasilapi", "nome": "BrasilAPI — taxas",
      "url": "https://brasilapi.com.br/docs",
-     "uso": "Selic, CDI e IPCA correntes, lidos uma vez por atualização da base."},
+     "uso": "Selic e CDI correntes, lidos uma vez por atualização da base quando o Banco Central não responde."},
 ]

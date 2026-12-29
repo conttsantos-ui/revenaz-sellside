@@ -18,13 +18,14 @@ const METODO = [
   ['Vínculo entre bases', 'Uma requerente do CADE é ligada a uma companhia aberta ou a uma empresa fechada só quando a razão social coincide por inteiro (sem acentos, pontuação e forma societária) e aponta para um único CNPJ, ou para um homônimo muito maior que os demais. Não há casamento aproximado: empresas que mudaram de nome, estrangeiras e homônimas ficam sem vínculo.'],
   ['Empresas fechadas', 'Sociedades com matriz ativa no cadastro da Receita e algum sinal de porte: lucro real com capital de R$ 1 milhão ou mais, capital de R$ 30 milhões ou mais (R$ 5 milhões em S.A.), dez filiais, fundo no quadro societário, contrato com o BNDES, registro na CVM ou participação em ato de concentração. Capital declarado acima de R$ 1 bilhão só é aceito com outra evidência de porte, porque o cadastro tem erros grosseiros.'],
   ['Controle das fechadas', 'Lido do quadro societário: fundo de investimento, estatal, sócio no exterior, outra pessoa jurídica ou pessoas físicas. Sociedades anônimas listam diretores e conselheiros, não acionistas, e por isso aparecem como "acionistas fora do cadastro".'],
+  ['Juros e câmbio', 'Séries do Banco Central. As diárias (meta da Selic, CDI, dólar e euro pela PTAX de venda) entram nos gráficos pelo valor do último dia de cada mês; os indicadores do topo da aba Macro mostram o último dia disponível. O investimento direto em 12 meses é a soma dos fluxos mensais, calculada pelo terminal.'],
   ['Fôlego de compradores', 'Na aba Compradores, quanto de dívida líquida ainda cabe até 3x o EBITDA dos últimos doze meses. É uma régua única para ordenar a lista, não o limite de crédito de cada companhia.'],
 ];
 
 const LIMITES = [
   'Não há valor nem múltiplo de transações privadas: nem a CVM nem o CADE divulgam preço de operações em dados estruturados. Quando uma companhia aberta divulga o preço, ele está no fato relevante.',
   'O CADE só recebe operações acima dos pisos de faturamento da lei: aquisições pequenas não passam por lá e não aparecem em Operações.',
-  'Juros e câmbio em série (Banco Central) ainda não entram: a aba Macro traz as séries do IBGE e as taxas correntes.',
+  'Juros e câmbio são os do Banco Central: valor do último dia e, nas séries, o do fim de cada mês. Não há curva de juros futuros, expectativas de mercado nem cotação de moeda durante o dia.',
   'A carteira de investidas dos FIPs não é pública em dados estruturados. O vínculo entre fundo e empresa aparece quando o fundo consta como sócio no cadastro da Receita ou como acionista no formulário de referência.',
   'Empresas fechadas não publicam demonstrações numa base única. O que há delas é cadastro (atividade, capital social, sócios, filiais), regime de tributação e financiamentos do BNDES; capital social não é medida de tamanho.',
   'Cotações são de fim de mês. Para preço do dia, digite a cotação nas células amarelas de Comps ou da ficha da companhia.',
@@ -58,7 +59,7 @@ export async function mount(el) {
           ['Ofertas públicas', F.int(c.ofertas)],
           ['Empresas fechadas', c.privadas ? `${F.int(c.privadas)}${cob.rfb ? `, cadastro de ${F.mon(`${cob.rfb}-01`)}` : ''}` : null],
           ['Financiamentos do BNDES', c.bndes ? `${F.int(c.bndes)}${cob.bndes ? ` até ${F.date(cob.bndes)}` : ''}` : null],
-          ['Séries macroeconômicas', c.macro ? F.int(c.macro) : null],
+          ['Séries macroeconômicas', c.macro ? `${F.int(c.macro)}${cob.cambio ? `, câmbio de ${F.date(cob.cambio)}` : ''}` : null],
         ]) })),
       block({ title: 'Como os números são calculados', body: h('dl', { class: 'facts', style: { gridTemplateColumns: '170px minmax(0, 76ch)', rowGap: '10px' } },
         METODO.map(([k, v]) => [h('dt', null, k), h('dd', { style: { whiteSpace: 'normal', lineHeight: 1.5 } }, v)])) }),

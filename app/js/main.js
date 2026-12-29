@@ -186,7 +186,7 @@ function pageHits(q) {
 const PAGE_HINT = {
   monitor: 'O que saiu nos últimos dias', screener: 'Filtrar companhias abertas', comps: 'Comparáveis e faixa de valor',
   operacoes: 'CADE, fatos relevantes, laudos, OPAs', investidores: 'Gestoras e fundos de participações', ofertas: 'Emissões e ranking de coordenadores',
-  privadas: 'Empresas fechadas por setor e porte', compradores: 'Listas de compradores por mandato', macro: 'Juros, inflação, atividade',
+  privadas: 'Empresas fechadas por setor e porte', compradores: 'Listas de compradores por mandato', macro: 'Juros, câmbio, inflação, atividade',
   copiloto: 'Perguntar ao Claude sobre os dados', fontes: 'De onde vem cada número',
 };
 
