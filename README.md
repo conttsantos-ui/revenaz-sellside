@@ -1,0 +1,112 @@
+# Revenaz Terminal
+
+Terminal de inteligência de M&A para o Brasil, montado só com dados públicos oficiais. Junta o que se
+usa de um FactSet, de um PitchBook e de um Capital IQ num lugar só: companhias abertas com
+demonstrações e múltiplos, operações notificadas ao CADE, fundos de participações e suas gestoras,
+ofertas públicas, o universo de empresas fechadas de porte médio e grande e as listas de compradores
+de cada mandato.
+
+Nenhum número é inventado. O que vem da fonte aparece em azul, o que o terminal calcula aparece em
+preto, e cada bloco diz de onde veio.
+
+## O que tem
+
+| Aba | Para quê | Fonte |
+| --- | --- | --- |
+| Monitor | O que saiu nos últimos dias: anúncios de M&A, atos de concentração, múltiplos por setor | CVM, CADE |
+| Screener | Filtrar as companhias abertas por setor, porte, margem, alavancagem e múltiplos | CVM |
+| Comps | Comparáveis lado a lado, com medianas, quartis e a faixa de valor implícita para um alvo | CVM |
+| Operações | Atos de concentração do CADE, fatos relevantes de M&A, laudos, OPAs, acordos de acionistas e participações relevantes | CADE, CVM |
+| Investidores | Gestoras e FIPs: patrimônio, capital a chamar, cotistas, histórico | CVM |
+| Ofertas | Emissões registradas e ranking de coordenadores | CVM |
+| Privadas | Cerca de 109 mil empresas fechadas: atividade, capital, filiais, sócios, lucro real, BNDES, CADE | Receita Federal, BNDES, CADE |
+| Compradores | Lista de potenciais compradores por mandato, com sugestões de abertas, fechadas, fundos e de quem já comprou no setor | todas |
+| Macro | Inflação, PIB, atividade, desemprego e taxas correntes | IBGE, BrasilAPI |
+| Copiloto | Perguntas em português respondidas com os dados do terminal | — |
+
+Cada companhia aberta tem uma ficha (demonstrações desde 2010, acionistas, administração, grupo,
+eventos, pares) e cada gestora tem a sua (fundos, operações no CADE, investidas conhecidas).
+Tudo exporta para Excel.
+
+## Como rodar
+
+O terminal é uma página estática que lê os arquivos de `app/data`. Esses arquivos não vêm com o
+código: são gerados pelo pipeline a partir das fontes públicas.
+
+```sh
+make setup          # ambiente Python (uv) com duckdb, requests e pytest
+make dados          # fetch + load + build + export: baixa tudo e grava app/data
+make serve          # http://127.0.0.1:8765
+make teste
+```
+
+Ou etapa por etapa, e só para o que interessa:
+
+```sh
+python -m pipeline fetch --only cvm cade      # baixa o que mudou
+python -m pipeline load  --only cade          # converte para Parquet
+python -m pipeline build --only deals privadas entidades
+python -m pipeline export --only deals privadas
+```
+
+A primeira carga completa pede cerca de 20 GB de disco e 12 GB de memória. A parte pesada é o
+cadastro da Receita (7 GB compactados, 21 milhões de empresas); as atualizações seguintes só baixam
+o que mudou. Sem a Receita (`--only` nas demais fontes) o terminal funciona sem a aba Privadas.
+
+## Como é feito
+
+```
+fontes públicas ─► data/raw ─► data/warehouse (Parquet + DuckDB) ─► app/data (JSON) ─► app (página estática)
+       fetch            load                 build                      export
+```
+
+- `pipeline/` — ETL em Python sobre DuckDB. Cada fonte é um módulo com `download()` e `load()`; cada
+  estágio de `build` é um módulo com `build(con)`; `export` grava JSON compacto, fatiado por empresa
+  ou por faixa de CNPJ para que a página só baixe o que abre.
+- `app/` — a página: módulos ES sem empacotador nem dependência externa. `js/store.js` lê os dados,
+  `js/views/` tem uma visão por aba, `js/caps.js` cuida do que depende de onde a página está hospedada
+  (listas salvas, exportação, copiloto) e degrada para o navegador quando não há.
+- `tests/` — pytest para as regras do pipeline e, via Node, para formatação, Excel e fatiamento.
+
+Variáveis de ambiente: `RVZ_RAW`, `RVZ_WAREHOUSE`, `RVZ_APP_DATA` e `RVZ_DB` mudam os caminhos;
+`RVZ_USER_AGENT` muda a identificação nas requisições; `RVZ_CADE_EDICAO` aponta a edição dos dados
+abertos do CADE quando ela muda; `RVZ_RFB_CONNECTIONS` limita as conexões à Receita.
+
+## Fontes
+
+| Fonte | O que entra |
+| --- | --- |
+| CVM, Dados Abertos | Cadastro, DFP e ITR, formulário de referência, documentos eventuais, FIPs, ofertas, carteiras mensais de fundos |
+| CADE | Atos de concentração desde 2015: dados abertos e editais e despachos publicados no SEI |
+| Receita Federal | Cadastro do CNPJ (empresas, estabelecimentos, sócios) e relação de empresas no lucro real |
+| BNDES, Dados Abertos | Financiamentos diretos e indiretos não automáticos; carteira da BNDESPar |
+| IBGE, SIDRA | Séries de preços, atividade e trabalho |
+| BrasilAPI | Selic, CDI e IPCA correntes |
+
+O pipeline baixa uma coisa de cada vez de cada fonte, com intervalo entre pedidos ao SEI do CADE e no
+máximo três conexões à Receita, e para quando a fonte recusa. Não usa rota que exija captcha nem se
+faz passar por navegador.
+
+## O que não tem, e por quê
+
+- **Valor e múltiplo de transações privadas.** Nem a CVM nem o CADE divulgam preço de operações em
+  dados estruturados. Quando uma companhia aberta divulga, está no fato relevante, a um clique.
+- **Cotação em tempo real.** As cotações são o fechamento de fim de mês implícito nas carteiras que os
+  fundos entregam à CVM. As células amarelas aceitam a cotação do dia.
+- **Carteira de investidas dos FIPs.** Não é pública em dados estruturados. O vínculo aparece quando o
+  fundo consta como sócio na Receita ou como acionista no formulário de referência.
+- **Demonstrações de empresas fechadas.** O que há delas é cadastro, regime de tributação e
+  financiamentos do BNDES. Capital social é declaratório e não mede tamanho.
+- **Juros e câmbio em série.** A fonte natural é o Banco Central (SGS); o módulo `macro` está pronto
+  para recebê-la.
+- **EBITDA ajustado.** O EBITDA é o reportado (EBIT mais depreciação e amortização), sem ajuste por
+  itens não recorrentes.
+
+A aba "Fontes e método" do terminal detalha cada cálculo.
+
+## Dados pessoais
+
+O cadastro da Receita é público, mas o terminal carrega só o que serve à análise de empresas: não
+entram registros de pessoas físicas (empresário individual, produtor rural), nem e-mail, telefone ou
+endereço de rua, nem o CPF mascarado de sócios. Entram nome, qualificação e data de entrada de
+sócios e administradores de sociedades.

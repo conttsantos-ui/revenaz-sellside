@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>Revenaz Terminal</title>
+<meta name="claude:search" content="Terminal de inteligência de fusões e aquisições no Brasil, no estilo de FactSet, PitchBook e Capital IQ. Pesquisa companhias abertas, demonstrações financeiras padronizadas, comparáveis, operações notificadas ao CADE, fundos de private equity, ofertas públicas e empresas privadas, e monta listas de potenciais compradores. Tela densa de planilha, com barra de comando no topo e abas embaixo.">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:ital,wdth,wght@0,62..125,100..900;1,62..125,100..900&amp;display=swap">
+<link rel="stylesheet" href="css/terminal.css">
+</head>
+<body>
+<div id="app">
+  <claude-header id="top">
+    <div class="hb">
+      <a class="brand" href="#monitor" title="Ir para o Monitor"><i></i><span>Revenaz</span></a>
+      <div class="nbox" id="nbox" title="Página atual">MONITOR</div>
+      <span class="fx" aria-hidden="true">fx</span>
+      <div class="cmdwrap">
+        <input class="cmd" id="cmd" type="text" role="combobox" aria-expanded="false" aria-controls="cmdlist" aria-autocomplete="list"
+               autocomplete="off" spellcheck="false" placeholder="Ticker, empresa, CNPJ, gestora ou página" aria-label="Buscar no terminal">
+        <div class="cmdlist" id="cmdlist" role="listbox" hidden></div>
+      </div>
+      <span class="kbd" aria-hidden="true">/</span>
+      <a class="tb" href="#fontes" title="Fontes e método" aria-label="Fontes e método" id="help"></a>
+    </div>
+  </claude-header>
+  <main id="sheet"></main>
+  <footer id="tabs">
+    <nav class="tabs" id="tablist" aria-label="Páginas"></nav>
+    <div class="status" id="status"></div>
+  </footer>
+</div>
+<script type="module" src="js/main.js"></script>
+</body>
+</html>

@@ -1,0 +1,369 @@
+// Acesso aos arquivos estáticos de app/data. Tudo é carregado sob demanda e fica em memória.
+import { norm, digits, ok, title } from './fmt.js';
+
+const cache = new Map();
+
+export function load(name) {
+  if (!cache.has(name)) {
+    const p = fetch(`data/${name}.json`).then((r) => {
+      if (!r.ok) throw new Error(`Não foi possível ler data/${name}.json (HTTP ${r.status}).`);
+      return r.json();
+    });
+    p.catch(() => cache.delete(name));
+    cache.set(name, p);
+  }
+  return cache.get(name);
+}
+
+/** Fatia estável de uma chave de texto: a mesma conta de pipeline/util.py (shard). */
+export function shard(key, n) {
+  let x = 0;
+  for (const ch of String(key)) x = (x * 31 + ch.charCodeAt(0)) % 1000003;
+  return x % n;
+}
+
+/** {cols, rows} → objetos. */
+export function objects(tbl) {
+  const { cols, rows } = tbl;
+  const n = cols.length;
+  return rows.map((r) => {
+    const o = {};
+    for (let i = 0; i < n; i++) o[cols[i]] = r[i];
+    return o;
+  });
+}
+
+const ratio = (a, b) => (ok(a) && ok(b) && b > 0 ? a / b : null);
+const growth = (a, b) => (ok(a) && ok(b) && a > 0 && b > 0 ? a / b - 1 : null);
+
+let metaP, companiesP;
+
+export function meta() { return (metaP ??= load('meta')); }
+
+/** Tem a base opcional? (deals, privadas, macro, bndes) */
+export async function has(key) {
+  const m = await meta();
+  return !!(m.contagens && m.contagens[key]);
+}
+
+/**
+ * Índice de companhias com indicadores derivados.
+ * Valores monetários em R$ mil. Derivados (margens, crescimento, alavancagem) são cálculo do terminal.
+ */
+export function companies() {
+  return (companiesP ??= load('empresas').then((tbl) => {
+    const list = objects(tbl);
+    const byCd = new Map(), byTicker = new Map(), byCnpj = new Map(), byRaiz = new Map();
+    for (const e of list) {
+      e.tks = e.tk ? e.tk.split(' ') : [];
+      e.code = e.tks[0] || `CVM ${e.cd}`;
+      e.mb = ratio(e.lb, e.rec);
+      e.me = e.tpl === 'g' ? ratio(e.ebitda, e.rec) : null;
+      e.mebit = ratio(e.ebit, e.rec);
+      e.ml = ratio(e.ll, e.rec);
+      e.g = e.base === 'LTM' ? growth(e.rec, e.rec_ant) ?? growth(e.rec0, e.rec1) : growth(e.rec0, e.rec1);
+      e.cagr = ok(e.rec0) && ok(e.rec3) && e.rec0 > 0 && e.rec3 > 0 ? Math.pow(e.rec0 / e.rec3, 1 / 3) - 1 : null;
+      e.gebitda = e.base === 'LTM' ? growth(e.ebitda, e.ebitda_ant) : growth(e.ebitda0, e.ebitda1);
+      e.alav = e.tpl === 'g' && ok(e.dl) && ok(e.ebitda) && e.ebitda > 0 ? e.dl / e.ebitda : null;
+      e.plc = ok(e.pl) ? e.pl - (e.mino || 0) : null;
+      e.roe = ok(e.llc) && ok(e.plc) && e.plc > 0 ? e.llc / e.plc : null;
+      e.capexrec = ratio(e.capex, e.rec);
+      e.circ = ok(e.acoes) ? e.acoes - (e.tes || 0) : null;
+      e.k = norm(`${e.nome} ${e.razao} ${e.ali || ''}`);
+      e.v = valuation(e);
+      e.kt = e.tks.map((t) => t.toLowerCase());
+      e.kc = digits(e.cnpj);
+      byCd.set(e.cd, e);
+      for (const t of e.tks) if (!byTicker.has(t) || e.sit === 'A') byTicker.set(t, e);
+      byCnpj.set(e.kc, e);
+      const raiz = e.kc.slice(0, 8);
+      if (!byRaiz.has(raiz) || e.sit === 'A') byRaiz.set(raiz, e);
+    }
+    const setores = [...new Set(list.map((e) => e.setor).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'pt-BR'));
+    return { list, byCd, byTicker, byCnpj, byRaiz, setores };
+  }));
+}
+
+/** Cotações digitadas no terminal (código → R$ por ação). Têm precedência sobre as da CVM. */
+export const overrides = new Map();
+
+/** Cotação em uso para um código: { px, dt, manual } ou null. */
+export function quote(e, ticker) {
+  if (overrides.has(ticker)) return { px: overrides.get(ticker), dt: null, manual: true };
+  const q = e.cot && e.cot.find((c) => c[0] === ticker);
+  return q ? { px: q[2], dt: q[3], manual: false, fundos: q[4] } : null;
+}
+
+/**
+ * Valor de mercado, valor da firma e múltiplos (valores em R$ mil).
+ * Valor de mercado = Σ cotação × ações da classe (tesouraria fora), pela receita que o pipeline calcula.
+ * Valor da firma = valor de mercado + dívida líquida + participação de não controladores; não se aplica a
+ * bancos e seguradoras. Sem cotação da CVM, vale a digitada: uma classe por código, ou todas as ações pelo
+ * único código informado (aproximação).
+ */
+export function valuation(e) {
+  let recipe = e.capr, approx = !!e.capx;
+  if (!recipe) {
+    const typed = e.tks.filter((t) => overrides.has(t));
+    if (!typed.length || !ok(e.acoes) || e.acoes <= 0) return null;
+    const f = ok(e.tes) && e.tes > 0 && e.tes < e.acoes ? 1 - e.tes / e.acoes : 1;
+    const on = typed.find((t) => /^.{4}3$/.test(t)), pn = typed.find((t) => /^.{4}[4-8]$/.test(t));
+    if (on && pn && e.q_on > 0 && e.q_pn > 0) recipe = [[on, e.q_on * f], [pn, e.q_pn * f]];
+    else if (on && !(e.q_pn > 0)) recipe = [[on, e.acoes * f]];
+    else { recipe = [[typed[0], e.acoes * f]]; approx = true; }
+  }
+  let cap = 0, dt = null, manual = false;
+  for (const [tk, mult] of recipe) {
+    const q = quote(e, tk);
+    if (!q || !ok(q.px) || q.px <= 0) return null;
+    if (q.manual) manual = true;
+    else if (!dt || q.dt < dt) dt = q.dt;
+    cap += q.px * mult;
+  }
+  cap /= 1e3;
+  const ev = e.tpl === 'g' && ok(e.dl) ? cap + e.dl + (e.mino || 0) : null;
+  const over = (a, b) => (a != null && ok(b) && b > 0 ? a / b : null);
+  return {
+    cap, ev, dt, manual, approx, recipe,
+    evrec: over(ev, e.rec), evebitda: over(ev, e.ebitda), evebit: over(ev, e.ebit),
+    pl: over(cap, e.llc), pvp: over(cap, e.plc),
+  };
+}
+
+/** Recalcula os múltiplos depois de mudar cotações digitadas. */
+export function revalue(idx, cds) {
+  for (const e of cds ? cds.map((cd) => idx.byCd.get(cd)).filter(Boolean) : idx.list) e.v = valuation(e);
+}
+
+/** Busca por ticker, nome ou CNPJ. A lista já vem ordenada por receita, o que desempata. */
+export function searchCompanies(idx, q, limit = 8) {
+  const s = norm(q).trim();
+  if (!s) return [];
+  const d = digits(q);
+  const out = [];
+  const seen = new Set();
+  const push = (e, rank) => { if (!seen.has(e.cd)) { seen.add(e.cd); out.push([rank + (e.sit === 'A' ? 0 : 5), e]); } };
+  for (const e of idx.list) {
+    if (e.kt.includes(s)) push(e, 0);
+    else if (e.kt.some((t) => t.startsWith(s))) push(e, 1);
+    else if (e.k.startsWith(s)) push(e, 2);
+    else if (s.length >= 2 && e.k.includes(' ' + s)) push(e, 3);
+    else if (s.length >= 3 && e.k.includes(s)) push(e, 4);
+    else if (d.length >= 4 && (e.kc.startsWith(d) || String(e.cd) === d)) push(e, 2);
+  }
+  out.sort((a, b) => a[0] - b[0]);
+  return out.slice(0, limit).map((x) => x[1]);
+}
+
+/** Detalhe de uma companhia (pacote empresa/pNNN.json). */
+export async function company(cd) {
+  const m = await meta();
+  const n = m.contagens.pacotes;
+  const pack = await load(`empresa/p${String(cd % n).padStart(3, '0')}`);
+  return pack[String(cd)] ?? null;
+}
+
+/** Link de documento do sistema ENET da CVM a partir da forma compacta [protocolo, sequência, versão]. */
+export function ipeUrl(link) {
+  if (Array.isArray(link)) {
+    return 'https://www.rad.cvm.gov.br/ENET/frmDownloadDocumento.aspx?Tela=ext&descTipo=IPE&CodigoInstituicao=1'
+      + `&numProtocolo=${link[0]}&numSequencia=${link[1]}&numVersao=${link[2]}`;
+  }
+  return typeof link === 'string' && link.startsWith('https://') ? link : null;
+}
+
+/** Endereço público seguro para abrir em nova aba: só https (os links da CVM vêm em http, no mesmo servidor). */
+export function https(url) {
+  if (typeof url !== 'string') return null;
+  let u = url.trim();
+  if (!u) return null;
+  if (/^http:\/\//i.test(u)) u = 'https://' + u.slice(7);
+  else if (!/^https:\/\//i.test(u)) { if (/^[\w-]+(\.[\w-]+)+(\/\S*)?$/.test(u)) u = 'https://' + u; else return null; }
+  try { return new URL(u).href; } catch { return null; }
+}
+
+export const TAGS = {
+  aquisicao: 'Aquisição', alienacao: 'Alienação', fusao: 'Fusão ou incorporação', controle: 'Controle', opa: 'OPA',
+  fechamento: 'Fechamento de capital', parceria: 'Parceria ou JV', cade: 'CADE', participacao: 'Participação relevante',
+  reestruturacao: 'Reestruturação de dívida', capital: 'Captação', recompra: 'Recompra', proventos: 'Proventos',
+  projecoes: 'Projeções', compra_participacao: 'Compra', venda_participacao: 'Venda',
+};
+export const CLASSES = {
+  FR: 'Fato relevante', CM: 'Comunicado ao mercado', LAUDO: 'Laudo de avaliação', ACORDO: 'Acordo de acionistas',
+  OPA: 'OPA', PART: 'Participação relevante',
+};
+
+// Documentos de emissores fora do índice (estrangeiros com BDR, registros antigos) trazem só o nome.
+const named = (list, idx, nomes) => {
+  for (const ev of list) { ev.e = idx.byCd.get(ev.cd) || null; ev.nome = ev.e ? ev.e.nome : title(nomes[ev.cd]) || `CVM ${ev.cd}`; }
+  return list;
+};
+
+let eventsP;
+export function events() {
+  return (eventsP ??= Promise.all([load('eventos'), companies()]).then(([tbl, idx]) => named(objects(tbl), idx, tbl.nomes || {})));
+}
+
+let stakesP;
+export function stakes() {
+  return (stakesP ??= Promise.all([load('participacoes'), load('eventos'), companies()]).then(([tbl, ev, idx]) => named(objects(tbl), idx, ev.nomes || {})));
+}
+
+let dealsP;
+/**
+ * Atos de concentração notificados ao CADE. Cada operação leva as requerentes em `ps`
+ * ({nome, papel: 1 compradora | 2 alvo | 0, grupo, pais, cd, raiz, gid}) e os índices por companhia aberta,
+ * empresa fechada e gestora dizem em que operações cada uma aparece.
+ */
+export function deals() {
+  return (dealsP ??= load('deals').then((tbl) => {
+    const list = objects(tbl);
+    const byCd = new Map(), byRaiz = new Map(), byGestora = new Map();
+    const push = (m, key, d) => { const a = m.get(key); if (!a) m.set(key, [d]); else if (a[a.length - 1] !== d) a.push(d); };
+    for (const d of list) {
+      d.ps = (d.ps || []).map(([nome, papel, grupo, pais, cd, raiz, gid]) => ({ nome, papel, grupo: grupo || null, pais: pais || null, cd: cd || null, raiz: raiz || null, gid: gid || null }));
+      d.div = d.div || [];
+      d.partes = d.ps.map((p) => p.nome).join('; ');
+      const compr = d.ps.filter((p) => p.papel === 1);
+      d.compr = compr.map((p) => p.nome).join('; ');
+      d.grupo = [...new Set(compr.map((p) => p.grupo).filter(Boolean))].join('; ');
+      d.alvo = d.ps.filter((p) => p.papel === 2).map((p) => p.nome).join('; ');
+      d.paises = [...new Set(d.ps.map((p) => p.pais).filter((x) => x && x !== 'Brasil'))];
+      d.cds = [...new Set(d.ps.map((p) => p.cd).filter(Boolean))];
+      d.k = norm(`${d.partes} ${d.ps.map((p) => p.grupo || '').join(' ')} ${d.setor || ''} ${d.num}`);
+      d.ks = norm(d.setor || '');
+      for (const p of d.ps) {
+        if (p.cd) push(byCd, p.cd, d);
+        if (p.raiz) push(byRaiz, p.raiz, d);
+        if (p.gid) push(byGestora, gestoraSlug(p.gid), d);
+      }
+    }
+    return { list, byCd, byRaiz, byGestora };
+  }));
+}
+
+/** Identificador de gestora em forma aceita no endereço da página (letras, dígitos e hífens). */
+export const gestoraSlug = (id) => String(id).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+
+let fundsP;
+export function funds() {
+  return (fundsP ??= load('fundos').then((d) => {
+    const fips = objects(d.fips), gestoras = objects(d.gestoras), historico = objects(d.historico);
+    const byGestora = new Map();
+    for (const f of fips) {
+      f.k = norm(f.nome);
+      if (!byGestora.has(f.gid)) byGestora.set(f.gid, []);
+      byGestora.get(f.gid).push(f);
+    }
+    for (const g of gestoras) { g.k = norm(g.nome); g.slug = gestoraSlug(g.id); }
+    return { fips, gestoras, historico, byGestora, gById: new Map(gestoras.map((g) => [g.id, g])), gBySlug: new Map(gestoras.map((g) => [g.slug, g])) };
+  }));
+}
+
+let offersP;
+export function offers() {
+  return (offersP ??= Promise.all([load('ofertas'), companies()]).then(([d, idx]) => {
+    const ofertas = objects(d.ofertas);
+    for (const o of ofertas) { o.e = o.cd ? idx.byCd.get(o.cd) || null : null; o.k = norm(`${o.emissor} ${o.lider || ''}`); }
+    return { ofertas, ranking: objects(d.ranking), volume: objects(d.volume) };
+  }));
+}
+
+/* ------------------------------------------------------------------ macro e BNDES */
+
+let macroP;
+/** Séries macroeconômicas: {series: [{id, nome, unidade, grupo, freq, fonte, pontos: [[aaaa-mm, valor]]}], byId, taxas}. */
+export function macro() {
+  return (macroP ??= load('macro').then((m) => ({ series: m.series, byId: new Map(m.series.map((x) => [x.id, x])), taxas: m.taxas || [] })));
+}
+
+let bndesP;
+/** Clientes do BNDES (por raiz do CNPJ), volume anual e a carteira da BNDESPAR. Valores em R$. */
+export function bndes() {
+  return (bndesP ??= Promise.all([load('bndes'), companies()]).then(([b, idx]) => {
+    const link = (list) => { for (const x of list) x.e = x.cd != null ? idx.byCd.get(x.cd) || null : null; return list; };
+    const clientes = link(objects(b.clientes));
+    for (const c of clientes) c.k = norm(c.cliente);
+    return { clientes, byRaiz: new Map(clientes.map((c) => [c.raiz, c])), anual: objects(b.anual), par: link(objects(b.par)),
+      parFundos: objects(b.par_fundos), parDesemb: link(objects(b.par_desemb)), parAno: b.par_ano, fatias: b.fatias };
+  }));
+}
+
+const CONTRATO = ['dt', 'contrato', 'valor', 'desembolsado', 'projeto', 'produto', 'forma', 'custo', 'juros', 'carencia', 'amortizacao', 'ativo', 'agente', 'inovacao', 'cnpj'];
+/** Contratos do BNDES de uma empresa (raiz do CNPJ, 8 dígitos); lista vazia se não houver. */
+export async function bndesContracts(raiz) {
+  if (!(await has('bndes'))) return [];
+  const b = await bndes();
+  if (!b.byRaiz.has(raiz)) return [];
+  const part = await load(`bndes/c${String(shard(raiz, b.fatias)).padStart(2, '0')}`);
+  return (part[raiz] || []).map((r) => Object.fromEntries(CONTRATO.map((k, i) => [k, r[i]])));
+}
+
+/* ------------------------------------------------------------------ empresas fechadas (Receita) */
+
+export const CONTROLE = { F: 'Fundo no quadro societário', E: 'Sócio no exterior', G: 'Sócia pessoa jurídica', P: 'Pessoas físicas',
+  A: 'S.A. (acionistas fora do cadastro)', U: 'Estatal', C: 'Cooperativa' };
+export const NATUREZA = { 2046: 'S.A. aberta', 2054: 'S.A. fechada', 2062: 'Ltda.', 2038: 'Economia mista', 2011: 'Empresa pública', 2143: 'Cooperativa',
+  2178: 'Filial de estrangeira', 2232: 'Sociedade simples', 2240: 'Simples ltda.', 2305: 'Eireli', 2313: 'Eireli' };
+// Holdings puras e sociedades que só administram imóveis próprios: donas de empresas, raramente o alvo.
+const VEICULOS = new Set([6461100, 6462000, 6463800, 6810201, 6810202, 6810203]);
+export const cnaeCode = (c) => { const s = String(c).padStart(7, '0'); return `${s.slice(0, 4)}-${s[4]}/${s.slice(5)}`; };
+
+let privP;
+/**
+ * Índice das empresas fechadas. Cada item: r (raiz do CNPJ), n (razão social), f (nome fantasia), nj (natureza jurídica),
+ * cap (capital social, R$), cnae, div (divisão CNAE), sec (seção), uf, mun, ano (fundação), fil (filiais ativas), ufs,
+ * lr (lucro real), ct (controle), bn (BNDES contratado, R$), cd (código CVM), esp (situação especial), ns (sócios), veic.
+ */
+export function privadas() {
+  return (privP ??= Promise.all([load('privadas'), load('cnae')]).then(([t, cnae]) => {
+    const secOf = new Map();
+    for (const [letra, , divs] of cnae.secoes) for (const d of divs) secOf.set(d, letra);
+    const list = objects(t);
+    const byRaiz = new Map();
+    for (const p of list) {
+      p.f = p.f || null; p.cap = p.cap || null; p.cnae = p.cnae || null; p.uf = p.uf || null; p.ano = p.ano || null;
+      p.bn = p.bn || null; p.cd = p.cd || null; p.esp = p.esp || null; p.ct = p.ct || null;
+      p.mun = p.m >= 0 ? t.municipios[p.m] : null;
+      p.div = p.cnae ? String(p.cnae).padStart(7, '0').slice(0, 2) : null;
+      p.sec = p.div ? secOf.get(p.div) || null : null;
+      p.veic = VEICULOS.has(p.cnae);
+      byRaiz.set(p.r, p);
+    }
+    let keyed = false;
+    const keys = () => { if (!keyed) { for (const p of list) p.k = norm(p.f ? `${p.n} ${p.f}` : p.n); keyed = true; } };
+    return {
+      list, byRaiz, keys, cnae, secOf, naturezas: t.naturezas, qualificacoes: t.qualificacoes, paises: t.paises, fatias: t.fatias,
+      snapshot: t.snapshot, cortes: t.cortes, sociosMax: t.socios_por_empresa,
+      atividade: (code) => (code ? cnae.classes[String(code)] || null : null),
+      divisao: (d) => (d ? cnae.divisoes[d] || null : null),
+      /** Busca por nome, nome fantasia ou CNPJ (raiz); devolve os maiores por capital. */
+      search(text, limit = 8) {
+        const q = norm(text).trim(), dg = digits(text);
+        if (q.length < 3 && dg.length < 8) return [];
+        keys();
+        const out = [];
+        if (dg.length >= 8 && byRaiz.has(dg.slice(0, 8))) out.push(byRaiz.get(dg.slice(0, 8)));
+        const words = q.split(/\s+/).filter(Boolean);
+        if (words.length) for (const p of list) { if (words.every((w) => p.k.includes(w))) { out.push(p); if (out.length >= limit) break; } }
+        return out.slice(0, limit);
+      },
+    };
+  }));
+}
+
+/** Detalhe de uma empresa fechada: {c: CNPJ da matriz, s: [CNAEs secundários], q: [sócios]}. */
+export async function privadaDetail(raiz) {
+  const ix = await privadas();
+  const part = await load(`privadas/s${String(shard(raiz, ix.fatias)).padStart(3, '0')}`);
+  const d = part[raiz];
+  if (!d) return null;
+  return { cnpj: d.c, secundarios: d.s, socios: d.q.map((q) => ({ nome: q[0], tipo: q[1], raiz: q[2] || null, qualif: q[3] || null, desde: q[4] || null,
+    pais: q[5] ? ix.paises[String(q[5])] || null : null, fundo: !!q[6] })) };
+}
+
+let invP;
+/** Em que empresas do universo cada pessoa jurídica é sócia: Map(raiz da sócia → {nome, raizes}). */
+export function privadaInv() {
+  return (invP ??= load('privadas/inv').then((o) => new Map(Object.entries(o).map(([k, v]) => [k, { nome: v[0], raizes: v[1] }]))));
+}

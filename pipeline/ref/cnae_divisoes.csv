@@ -1,0 +1,88 @@
+secao;secao_nome;divisao;divisao_nome
+A;Agropecuária;01;Agricultura e pecuária
+A;Agropecuária;02;Produção florestal
+A;Agropecuária;03;Pesca e aquicultura
+B;Indústrias extrativas;05;Extração de carvão mineral
+B;Indústrias extrativas;06;Extração de petróleo e gás natural
+B;Indústrias extrativas;07;Extração de minerais metálicos
+B;Indústrias extrativas;08;Extração de minerais não metálicos
+B;Indústrias extrativas;09;Apoio à extração de minerais
+C;Indústrias de transformação;10;Alimentos
+C;Indústrias de transformação;11;Bebidas
+C;Indústrias de transformação;12;Fumo
+C;Indústrias de transformação;13;Têxteis
+C;Indústrias de transformação;14;Vestuário e acessórios
+C;Indústrias de transformação;15;Couro e calçados
+C;Indústrias de transformação;16;Produtos de madeira
+C;Indústrias de transformação;17;Celulose e papel
+C;Indústrias de transformação;18;Impressão e reprodução de gravações
+C;Indústrias de transformação;19;Derivados de petróleo e biocombustíveis
+C;Indústrias de transformação;20;Produtos químicos
+C;Indústrias de transformação;21;Farmoquímicos e farmacêuticos
+C;Indústrias de transformação;22;Borracha e plástico
+C;Indústrias de transformação;23;Minerais não metálicos
+C;Indústrias de transformação;24;Metalurgia
+C;Indústrias de transformação;25;Produtos de metal
+C;Indústrias de transformação;26;Informática, eletrônicos e ópticos
+C;Indústrias de transformação;27;Máquinas e materiais elétricos
+C;Indústrias de transformação;28;Máquinas e equipamentos
+C;Indústrias de transformação;29;Veículos automotores e autopeças
+C;Indústrias de transformação;30;Outros equipamentos de transporte
+C;Indústrias de transformação;31;Móveis
+C;Indústrias de transformação;32;Produtos diversos
+C;Indústrias de transformação;33;Manutenção e instalação de máquinas
+D;Eletricidade e gás;35;Eletricidade, gás e outras utilidades
+E;Água, esgoto e resíduos;36;Captação, tratamento e distribuição de água
+E;Água, esgoto e resíduos;37;Esgoto
+E;Água, esgoto e resíduos;38;Coleta e tratamento de resíduos; recuperação de materiais
+E;Água, esgoto e resíduos;39;Descontaminação e gestão de resíduos
+F;Construção;41;Construção de edifícios
+F;Construção;42;Obras de infraestrutura
+F;Construção;43;Serviços especializados para construção
+G;Comércio;45;Comércio e reparação de veículos
+G;Comércio;46;Comércio atacadista
+G;Comércio;47;Comércio varejista
+H;Transporte e logística;49;Transporte terrestre
+H;Transporte e logística;50;Transporte aquaviário
+H;Transporte e logística;51;Transporte aéreo
+H;Transporte e logística;52;Armazenamento e atividades auxiliares dos transportes
+H;Transporte e logística;53;Correio e entregas
+I;Alojamento e alimentação;55;Alojamento
+I;Alojamento e alimentação;56;Alimentação
+J;Informação e comunicação;58;Edição
+J;Informação e comunicação;59;Cinema, vídeo, televisão e música
+J;Informação e comunicação;60;Rádio e televisão
+J;Informação e comunicação;61;Telecomunicações
+J;Informação e comunicação;62;Serviços de tecnologia da informação
+J;Informação e comunicação;63;Serviços de informação
+K;Finanças e seguros;64;Serviços financeiros
+K;Finanças e seguros;65;Seguros, previdência e planos de saúde
+K;Finanças e seguros;66;Atividades auxiliares de finanças e seguros
+L;Atividades imobiliárias;68;Atividades imobiliárias
+M;Serviços profissionais e técnicos;69;Jurídicas, contabilidade e auditoria
+M;Serviços profissionais e técnicos;70;Sedes de empresas e consultoria em gestão
+M;Serviços profissionais e técnicos;71;Arquitetura, engenharia e testes técnicos
+M;Serviços profissionais e técnicos;72;Pesquisa e desenvolvimento
+M;Serviços profissionais e técnicos;73;Publicidade e pesquisa de mercado
+M;Serviços profissionais e técnicos;74;Outras atividades profissionais e técnicas
+M;Serviços profissionais e técnicos;75;Atividades veterinárias
+N;Serviços administrativos;77;Aluguéis não imobiliários e gestão de intangíveis
+N;Serviços administrativos;78;Seleção e locação de mão de obra
+N;Serviços administrativos;79;Agências de viagens e operadores turísticos
+N;Serviços administrativos;80;Vigilância e segurança
+N;Serviços administrativos;81;Serviços para edifícios e paisagismo
+N;Serviços administrativos;82;Serviços de escritório e apoio às empresas
+O;Administração pública;84;Administração pública, defesa e seguridade social
+P;Educação;85;Educação
+Q;Saúde e serviços sociais;86;Atenção à saúde humana
+Q;Saúde e serviços sociais;87;Saúde com assistência social em residências coletivas
+Q;Saúde e serviços sociais;88;Assistência social sem alojamento
+R;Artes, cultura e esporte;90;Atividades artísticas e de espetáculos
+R;Artes, cultura e esporte;91;Patrimônio cultural e ambiental
+R;Artes, cultura e esporte;92;Jogos de azar e apostas
+R;Artes, cultura e esporte;93;Esporte, recreação e lazer
+S;Outros serviços;94;Organizações associativas
+S;Outros serviços;95;Reparação de equipamentos e objetos pessoais
+S;Outros serviços;96;Outros serviços pessoais
+T;Serviços domésticos;97;Serviços domésticos
+U;Organismos internacionais;99;Organismos internacionais

@@ -1,0 +1,11 @@
+# dados brutos, warehouse e os arquivos do terminal são reconstruídos pelo pipeline (make dados)
+data/raw/
+data/warehouse/
+app/data/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+node_modules/
+.DS_Store
+*.log
