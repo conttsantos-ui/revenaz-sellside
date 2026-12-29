@@ -34,6 +34,18 @@ from .util import log
 
 OUT = config.APP_DATA
 TARGET_PACK_BYTES = 420_000
+
+
+def pack_count(total_bytes: int) -> int:
+    """Número de pacotes de ``empresa/``: o primeiro primo que dá pacotes de até ``TARGET_PACK_BYTES`` em média.
+
+    Primo de propósito: o código CVM termina em dígito verificador e anda em passos regulares, de modo que um divisor
+    composto (81, por exemplo) deixa pacotes vazios e outros com o triplo do tamanho.
+    """
+    n = max(11, math.ceil(total_bytes / TARGET_PACK_BYTES))
+    while any(n % k == 0 for k in range(2, math.isqrt(n) + 1)):
+        n += 1
+    return n
 STATEMENT_YEARS = 6       # exercícios "como reportado" no detalhe da companhia
 QUARTERS = 24             # trimestres padronizados no detalhe
 EVENTS_PER_COMPANY = 80
@@ -151,8 +163,12 @@ def export_empresas(con) -> dict:
 def _add_quotes(con, data: dict) -> int:
     """Acrescenta a cada companhia as cotações (``cot``), a composição da unit (``un``) e a receita do valor de mercado.
 
-    ``cot``  = [[código, classe, cotação, data, fundos, base], ...]; ``base`` = 1 quando a cotação é anterior a um
-               grupamento ou desdobramento que a contagem de ações já reflete (ver ``acoes.price_basis``)
+    ``cot``  = [[código, classe, cotação, data, fundos, base, fonte], ...]; ``base`` = 1 quando a cotação é anterior
+               a um grupamento ou desdobramento que a contagem de ações já reflete (ver ``acoes.price_basis``);
+               ``fonte`` = 'b3' (fechamento oficial do pregão) ou 'cvm' (fim de mês, carteiras de fundos)
+    ``b3``   = [[código, média de 90 dias, pregões na média, giro médio de 21 pregões, de 63 pregões, dias com
+               negócio nos 63, pregões contados, máxima de 52 semanas, mínima, desde quando, data do salto de
+               preço, fechamento anterior, data dele, CODBDI], ...] — só com o arquivo da B3 (ver ``b3.resumo``)
     ``un``   = [ordinárias, preferenciais] de cada unit, quando a companhia tem unit
     ``capr`` = [[código, multiplicador], ...]: quantas ações de hoje cada cotação multiplica
     ``capx`` = 1 quando a receita é uma aproximação (ver ``mercado.cap_recipe``)
@@ -161,16 +177,30 @@ def _add_quotes(con, data: dict) -> int:
     cotação anterior ao evento multiplica a contagem anterior, nunca a nova. Quem aplica o fator é quem tem a
     cotação na mão (``store.valuation`` na página), porque cotação do dia e cotação digitada já vêm na base nova.
     """
-    data["cols"] += ["cot", "un", "capr", "capx"]
+    data["cols"] += ["cot", "un", "capr", "capx", "b3"]
     quotes: dict[int, list] = defaultdict(list)
+    weigh: dict[str, tuple] = {}
+    stats: dict[int, list] = defaultdict(list)
     units: dict[int, tuple[int, int]] = {}
     old_basis = auditoria.price_bases(con)
+    last = None
     if has(con, "cotacao"):
-        for cd, tk, cl, px, d, nf in con.execute(
-                "SELECT cd_cvm, ticker, classe, preco, dt, fundos FROM cotacao ORDER BY cd_cvm, fundos DESC, ticker").fetchall():
-            quotes[cd].append([tk, cl, round(px, 4), d.isoformat(), nf, 1 if tk in old_basis else 0])
+        sourced = "fonte" in auditoria._columns(con, "cotacao")
+        for cd, tk, cl, px, d, nf, fonte, giro in con.execute(
+                "SELECT cd_cvm, ticker, classe, preco, dt, fundos, fonte, giro FROM cotacao "
+                "ORDER BY cd_cvm, fonte = 'b3' DESC, giro DESC NULLS LAST, fundos DESC, ticker" if sourced else
+                "SELECT cd_cvm, ticker, classe, preco, dt, fundos, 'cvm', NULL FROM cotacao ORDER BY cd_cvm, fundos DESC, ticker").fetchall():
+            quotes[cd].append([tk, cl, round(px, 4), d.isoformat(), nf, 1 if tk in old_basis else 0, fonte])
+            weigh[tk] = (mercado.peso(fonte, nf, giro), d)
+            last = d if last is None or d > last else last
         units = {cd: (a, b) for cd, a, b in con.execute("SELECT cd_cvm, n_on, n_pn FROM unit").fetchall()}
-    last = max((q[3] for qs in quotes.values() for q in qs), default=None)
+        if sourced and has(con, "b3_resumo"):
+            for r in con.execute("""
+                SELECT cd_cvm, ticker, media90, dias90, giro21, giro63, dias63, pregoes63, max52, min52, desde, quebra, px_ant, dt_ant, bdi
+                FROM b3_resumo ORDER BY cd_cvm, coalesce(giro63, giro21) DESC NULLS LAST, ticker
+            """).fetchall():
+                stats[r[0]].append([r[1], _clean(r[2], 4), r[3], _clean(r[4], 0), _clean(r[5], 0), r[6], r[7], _clean(r[8], 4),
+                                    _clean(r[9], 4), _clean(r[10]), _clean(r[11]), _clean(r[12], 4), _clean(r[13]), r[14]])
     col = {c: i for i, c in enumerate(data["cols"])}
     priced = 0
     for row in data["rows"]:
@@ -179,11 +209,12 @@ def _add_quotes(con, data: dict) -> int:
         recipe = None
         if q:
             recipe = mercado.cap_recipe(row[col["q_on"]], row[col["q_pn"]], row[col["acoes"]], row[col["tes"]],
-                                        {t: (cl, nf, d == last) for t, cl, _, d, nf, _ in q}, units.get(cd))
+                                        {t[0]: (t[1], weigh[t[0]][0], mercado.recente(weigh[t[0]][1], last)) for t in q}, units.get(cd))
         priced += recipe is not None
         row += [q, list(units[cd]) if cd in units else None,
                 [[t, round(m)] for t, m in recipe[0]] if recipe else None,
-                (1 if recipe[1] else 0) if recipe else None]
+                (1 if recipe[1] else 0) if recipe else None,
+                stats.get(cd)]
     return priced
 
 
@@ -275,6 +306,7 @@ def export_packs(con) -> dict:
             "SELECT cd_cvm, ticker, classe, mercado, segmento FROM empresa_ticker ORDER BY cd_cvm, fundos DESC, ticker").fetchall():
         tickers[cd].append([t, cl, merc, seg])
     precos, detentores = _market_details(con)
+    diarios = _daily_prices(con)
     docs = defaultdict(dict)
     for cd, doc, ref, link in con.execute(f"""
         SELECT cd_cvm, doc, dt_refer, link FROM read_parquet('{config.WAREHOUSE}/cvm/fin/idx_*.parquet')
@@ -321,13 +353,13 @@ def export_packs(con) -> dict:
                 stmts[stmt].append([conta, r["ds"][(stmt, conta)], vals])
             d["rep"] = {"p": periods, **{k.lower(): v for k, v in stmts.items() if v}}
         for key, src in (("acionistas", acionistas), ("admins", admins), ("part", part), ("eventos", eventos),
-                         ("px", precos), ("hold", detentores)):
+                         ("px", precos), ("pxd", diarios), ("hold", detentores)):
             if cd in src:
                 d[key] = src[cd]
         details[cd] = d
 
     total = sum(len(json.dumps(d, ensure_ascii=False, separators=(",", ":")).encode()) for d in details.values())
-    n_packs = max(8, math.ceil(total / TARGET_PACK_BYTES))
+    n_packs = pack_count(total)
     packs: dict[int, dict] = defaultdict(dict)
     for cd, d in details.items():
         packs[cd % n_packs][str(cd)] = d
@@ -340,6 +372,27 @@ def export_packs(con) -> dict:
     log(f"export: empresa/ — {len(details):,} companhias em {n_packs} pacotes "
         f"({total / 1e6:.1f} MB no total, maior pacote {biggest / 1e3:.0f} KB)")
     return {"pacotes": n_packs}
+
+
+def _daily_prices(con) -> dict[int, list]:
+    """Fechamentos diários da B3 de cada companhia, sem ajuste por proventos nem por grupamento ou desdobramento.
+
+    ``pxd`` = [[código, primeira data, [dias corridos desde a primeira data, ...], [fechamento, ...]], ...], na
+    ordem das cotações em uso. Só existe quando o arquivo da B3 foi carregado.
+    """
+    out: dict[int, list] = defaultdict(list)
+    if not has(con, "b3_fechamento") or not has(con, "b3_resumo"):
+        return out
+    series: dict[tuple[int, str], list] = defaultdict(list)
+    for cd, tk, d, px in con.execute("SELECT cd_cvm, ticker, dt, preco FROM b3_fechamento ORDER BY cd_cvm, ticker, dt").fetchall():
+        series[(cd, tk)].append((d, px))
+    for cd, tk in con.execute(
+            "SELECT cd_cvm, ticker FROM b3_resumo ORDER BY cd_cvm, coalesce(giro63, giro21) DESC NULLS LAST, ticker").fetchall():
+        pts = series.get((cd, tk))
+        if pts:
+            d0 = pts[0][0]
+            out[cd].append([tk, d0.isoformat(), [(d - d0).days for d, _ in pts], [round(px, 2) for _, px in pts]])
+    return out
 
 
 def _market_details(con) -> tuple[dict, dict]:
@@ -372,10 +425,11 @@ def _market_details(con) -> tuple[dict, dict]:
     units = {cd: a + b for cd, a, b in con.execute("SELECT cd_cvm, n_on, n_pn FROM unit").fetchall()}
     shares = dict(con.execute("SELECT cd_cvm, acoes_total FROM empresa WHERE acoes_total > 0").fetchall())
     # Carteira anterior a um grupamento ou desdobramento: a participação se mede sobre a contagem da mesma base.
-    old_basis = auditoria.price_bases(con)
+    old_basis = auditoria.price_bases(con, fonte="cvm")
     if old_basis:
         quoted: dict[int, list] = defaultdict(list)
-        for cd, tk in con.execute("SELECT cd_cvm, ticker FROM cotacao").fetchall():
+        for cd, tk in con.execute(
+                f"SELECT cd_cvm, ticker FROM {'cotacao_cvm' if has(con, 'cotacao_cvm') else 'cotacao'}").fetchall():
             quoted[cd].append(tk)
         for cd, k in con.execute(
                 "SELECT cd_cvm, acoes_fator FROM empresa WHERE acoes_fator IS NOT NULL AND acoes_total > 0").fetchall():
@@ -566,6 +620,10 @@ def run(con: duckdb.DuckDBPyConnection, only: list[str] | None = None) -> None:
     """).fetchone()
     mercado_dt = (con.execute("SELECT (SELECT max(dt) FROM cotacao), (SELECT max(dt) FROM detentor)").fetchone()
                   if has(con, "cotacao") else (None, None))
+    # Com o arquivo da B3 a cotação em uso é o fechamento do último pregão; a de fim de mês da CVM fica como conferência.
+    b3_dt = (con.execute("SELECT max(dt), count(*) FROM cotacao WHERE fonte = 'b3'").fetchone()
+             if has(con, "cotacao") and "fonte" in auditoria._columns(con, "cotacao") else (None, 0))
+    cvm_dt = con.execute("SELECT max(dt) FROM cotacao_cvm").fetchone()[0] if has(con, "cotacao_cvm") else mercado_dt[0]
     # Bases opcionais: até quando cada uma vai (mês do cadastro da Receita, última notificação ao CADE, último contrato do BNDES).
     rfb_mes = config.WAREHOUSE / "rfb" / "snapshot.txt"
     extras = {
@@ -575,11 +633,14 @@ def run(con: duckdb.DuckDBPyConnection, only: list[str] | None = None) -> None:
         # dia da última PTAX carregada: é até onde vão os valores do dia da aba Macro
         "cambio": (_clean(con.execute("SELECT max(dt) FROM macro_ultimo WHERE id = 'dolar'").fetchone()[0])
                    if has(con, "macro_ultimo") else None),
+        "cotacao_b3": _clean(b3_dt[0]),
+        "cotacao_cvm": _clean(cvm_dt),
     }
     # A lista de fontes só cita o Banco Central e a BrasilAPI quando esta base usa dados deles.
     usadas = {
         "bcb": has(con, "macro_ultimo") and con.execute("SELECT count(*) FROM macro_ultimo").fetchone()[0] > 0,
         "brasilapi": has(con, "macro_taxa") and con.execute("SELECT count(*) FROM macro_taxa").fetchone()[0] > 0,
+        "b3": bool(b3_dt[1]),
     }
     meta = {
         "gerado_em": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
@@ -606,6 +667,10 @@ FONTES = [
      "uso": "Cadastro das companhias abertas, demonstrações (DFP e ITR), formulário de referência (acionistas, "
             "administradores, participações), fatos relevantes e comunicados, fundos de participações, ofertas "
             "públicas e as carteiras mensais dos fundos, de onde saem as cotações de fim de mês e os fundos detentores."},
+    {"id": "b3", "nome": "B3 — cotações históricas",
+     "url": "https://www.b3.com.br/pt_br/market-data-e-indices/servicos-de-dados/market-data/historico/mercado-a-vista/series-historicas/",
+     "uso": "Fechamento oficial de cada pregão do mercado à vista, com volume, máxima e mínima: é a cotação em uso no "
+            "valor de mercado e a base da média de 90 dias, do giro médio e da faixa de 52 semanas."},
     {"id": "cade", "nome": "CADE — atos de concentração",
      "url": "https://www.gov.br/cade/pt-br",
      "uso": "Operações de fusão e aquisição notificadas desde 2015: requerentes, grupo econômico, papel de cada "

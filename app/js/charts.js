@@ -173,7 +173,7 @@ export function lines(o) {
     series.forEach((sr, j) => {
       let d = '', pen = false, count = 0, lastI = -1;
       sr.values.forEach((v, i) => {
-        if (!F.ok(v)) { pen = false; return; }
+        if (!F.ok(v)) { if (!o.connect) pen = false; return; }
         d += `${pen ? 'L' : 'M'}${x(i).toFixed(1)},${y(v).toFixed(1)}`;
         pen = true; count++; lastI = i;
       });

@@ -108,7 +108,7 @@ export async function mount(el, ctx) {
     if (!tk) return F.DASH;
     const q = S.quote(e, tk), base = S.baseQuote(e, tk)?.px;
     const inp = h('input', { class: 'cellin', inputmode: 'decimal', value: q ? F.num(q.px, 2) : '', placeholder: base != null ? F.num(base, 2) : 'digite',
-      title: `${tk}: ${q?.manual ? 'cotação digitada' : q?.src === 'live' ? 'último negócio de ' + F.dhm(q.t) : q ? 'fechamento de ' + F.date(q.dt) : 'sem cotação'}`, 'aria-label': `Cotação de ${tk}, em reais por ação` });
+      title: `${tk}: ${q?.manual ? 'cotação digitada' : q?.src === 'live' ? 'último negócio de ' + F.dhm(q.t) : q ? `fechamento de ${F.date(q.dt)}${q.src === 'b3' ? ' na B3' : q.src === 'cvm' ? ' (fim de mês, CVM)' : ''}` : 'sem cotação'}`, 'aria-label': `Cotação de ${tk}, em reais por ação` });
     inp.addEventListener('change', () => {
       const x = F.parse(inp.value);
       if (x == null || x <= 0 || (base != null && Math.abs(x - base) < 0.005)) precos.remove(tk); else precos.put(tk, { px: x, em: new Date().toISOString().slice(0, 10) });
@@ -152,7 +152,7 @@ export async function mount(el, ctx) {
     const stats = columns.map((c) => (c.stat ? statOf(c, table.rows) : null));
     for (const [key, label] of STAT_ROWS) m.push(columns.slice(0, -1).map((c, j) => (j === 0 ? label : stats[j] ? stats[j][key] : null)));
     return { matrix: m, kinds: table.kinds().slice(0, -1), name: st.alvo.nome ? `Comps ${st.alvo.nome}` : 'Comps',
-      notes: [`Fonte: CVM (DFP/ITR, formulário de referência e carteiras de fundos). Valores em ${F.unitLabel()}. ${L.stamp(meta.cobertura)}, salvo as digitadas.`,
+      notes: [`Fonte das demonstrações: CVM (DFP/ITR e formulário de referência). Valores em ${F.unitLabel()}. ${L.stamp(meta.cobertura)}, salvo as digitadas.`,
         'Múltiplos negativos ou acima de 1.000x ficam fora das estatísticas. EBITDA sem ajustes.'] };
   };
 

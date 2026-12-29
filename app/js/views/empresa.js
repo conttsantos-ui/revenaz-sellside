@@ -213,7 +213,8 @@ export async function mount(el, ctx, route) {
 
   function kpis() {
     const v = e.v;
-    const quoteNote = v ? (v.manual ? 'cotação digitada' : v.src === 'live' ? `último negócio ${F.dhm(v.t)}` : `cotação de ${F.date(v.dt)}`) + (v.approx ? ', aproximado' : '') : 'sem cotação';
+    const quoteNote = v ? (v.manual ? 'cotação digitada' : v.src === 'live' ? `último negócio ${F.dhm(v.t)}` : v.src === 'b3' ? `fechamento de ${F.date(v.dt)} (B3)`
+      : `cotação de ${F.date(v.dt)}`) + (v.approx ? ', aproximado' : '') : 'sem cotação';
     const out = [kpi('Valor de mercado', v ? F.brlMil(v.cap) : F.DASH, 'calc', quoteNote)];
     if (tpl === 'g') {
       out.push(
@@ -279,17 +280,100 @@ export async function mount(el, ctx, route) {
   }
 
   function chartPrice() {
-    const px = (pack.px || []).slice(0, 3);
-    if (!px.length) return null;
-    const months = [...new Set(px.flatMap(([, a]) => a.map((r) => r[0])))].sort();
-    const labels = months.map((m) => F.mon(m + '-01'));
-    const series = px.map(([tk, a]) => { const map = new Map(a); return { name: tk, values: months.map((m) => map.get(m) ?? null) }; });
-    return vizBlock({
-      title: 'Cotação', unit: 'R$ por ação, fechamento do mês',
-      foot: 'Fonte: CVM, composição das carteiras de fundos (preço que os fundos informam para a posição de fim de mês). Série sem ajuste por proventos, desdobramentos ou grupamentos.',
-      chart: () => G.lines({ labels, series, fmt: (x) => F.num(x, x < 10 ? 1 : 0), tipFmt: (x) => 'R$ ' + F.num(x, 2), label: 'Cotação de fechamento mensal' }),
-      table: () => miniTable(['Mês', ...series.map((x) => x.name)], labels.map((l, i) => [l, ...series.map((x) => F.num(x.values[i], 2))]).reverse()),
+    // Mesma ordem e mesma cor por código nas duas séries: a cor acompanha o papel, não a posição na lista.
+    const rank = (tk) => { const i = e.tks.indexOf(tk); return i < 0 ? 99 : i; };
+    const sorted = (rows) => [...(rows || [])].sort((a, b) => rank(a[0]) - rank(b[0]) || (a[0] < b[0] ? -1 : 1)).slice(0, 3);
+    const px = sorted(pack.px), pxd = sorted(pack.pxd);
+    if (!px.length && !pxd.length) return null;
+    const codes = [...new Set([...pxd, ...px].map((r) => r[0]))].sort((a, b) => rank(a) - rank(b) || (a < b ? -1 : 1));
+    const hue = (tk) => `var(--s${(codes.indexOf(tk) % 8) + 1})`;
+    const monthly = () => {
+      const months = [...new Set(px.flatMap(([, a]) => a.map((r) => r[0])))].sort();
+      return {
+        labels: months.map((m) => F.mon(m + '-01')), full: null, head: 'Mês', label: 'Cotação de fechamento mensal',
+        series: px.map(([tk, a]) => { const map = new Map(a); return { name: tk, color: hue(tk), values: months.map((m) => map.get(m) ?? null) }; }),
+      };
+    };
+    // pxd = [código, primeira data, dias corridos desde ela, fechamentos]: dia sem negócio fica sem ponto e a linha passa direto
+    const daily = () => {
+      const maps = pxd.map(([tk, d0, offs, vals]) => [tk, new Map(offs.map((o, i) => [new Date(Date.parse(d0) + o * 864e5).toISOString().slice(0, 10), vals[i]]))]);
+      const days = [...new Set(maps.flatMap(([, m]) => [...m.keys()]))].sort();
+      return {
+        labels: days.map((d) => `${d.slice(8)}/${d.slice(5, 7)}`), full: days.map((d) => F.date(d)), head: 'Pregão', label: 'Cotação de fechamento diário',
+        series: maps.map(([tk, m]) => ({ name: tk, color: hue(tk), values: days.map((d) => m.get(d) ?? null) })),
+      };
+    };
+    let range = pxd.length ? 'dia' : 'mes', mode = 'chart';
+    const body = h('div');
+    const btn = h('button', { class: 'btn sm bare', type: 'button', title: 'Alternar entre gráfico e tabela' });
+    const draw = () => {
+      const d = range === 'dia' ? daily() : monthly();
+      set(body, mode === 'chart'
+        ? G.lines({ labels: d.labels, series: d.series, connect: true, fmt: (x) => F.num(x, x < 10 ? 1 : 0), tipFmt: (x) => 'R$ ' + F.num(x, 2), label: d.label,
+          tipTitle: d.full ? (_, i) => d.full[i] : null })
+        : h('div', { style: { overflow: 'auto', maxHeight: '300px' } },
+          miniTable([d.head, ...d.series.map((x) => x.name)], (d.full || d.labels).map((l, i) => [l, ...d.series.map((x) => F.num(x.values[i], 2))]).reverse())));
+      set(btn, icon(mode === 'chart' ? 'table' : 'chart', 14), mode === 'chart' ? 'Tabela' : 'Gráfico');
+    };
+    btn.addEventListener('click', () => { mode = mode === 'chart' ? 'table' : 'chart'; draw(); });
+    const seg = pxd.length && px.length ? segmented([['dia', 'Diário (B3)'], ['mes', 'Mensal (CVM)']], range, (v) => { range = v; draw(); }, 'Série de cotações') : null;
+    draw();
+    return block({
+      title: 'Cotação', unit: pxd.length ? 'R$ por ação, fechamento' : 'R$ por ação, fechamento do mês', actions: [seg, btn], body,
+      foot: (pxd.length ? 'Fonte: B3, cotações históricas do mercado à vista (fechamento de cada pregão)' + (px.length ? '; a série mensal vem da CVM, do preço que os fundos informam para a posição de fim de mês. ' : '. ')
+        : 'Fonte: CVM, composição das carteiras de fundos (preço que os fundos informam para a posição de fim de mês). ')
+        + 'Séries sem ajuste por proventos, desdobramentos ou grupamentos.',
     });
+  }
+
+  /** Categorias especiais de negociação no arquivo da B3 (código BDI); o lote-padrão (02) não leva nota. */
+  const SITUACAO_B3 = { '05': 'sancionada', '06': 'concordatária', '07': 'em recuperação extrajudicial', '08': 'em recuperação judicial',
+    '09': 'em regime de administração especial temporária', '11': 'sob intervenção' };
+
+  /** Faixa de 52 semanas com a posição do preço: mínima, régua e máxima. */
+  const rangeBar = (px, lo, hi) => {
+    if (!(hi > 0) || !(lo > 0) || hi <= lo) return F.DASH;
+    const pos = Math.max(0, Math.min(1, (px - lo) / (hi - lo)));
+    return h('span', { class: 'rng', title: `Mínima de R$ ${F.num(lo, 2)} e máxima de R$ ${F.num(hi, 2)} em 52 semanas; o preço está a ${F.pct(pos, 0)} do caminho` },
+      F.num(lo, 2), h('i', null, h('b', { style: { left: `${(pos * 100).toFixed(1)}%` } })), F.num(hi, 2));
+  };
+
+  /** O pregão oficial: fechamento, média de 90 dias, faixa de 52 semanas e giro, do arquivo de cotações históricas da B3. */
+  function b3Block() {
+    if (!e.b3s) return null;
+    const rows = e.tks.map((tk) => [tk, e.b3s.get(tk), S.closeQuote(e, tk)]).filter(([, st, q]) => st && q && q.src === 'b3');
+    if (!rows.length) return null;
+    const last = rows.reduce((m, [, , q]) => (q.dt > m ? q.dt : m), '');
+    const table = h('table', { class: 't' },
+      h('thead', null, h('tr', null, h('th', null, 'Código'), h('th', { class: 'num' }, 'Fechamento (R$)'), h('th', null, 'Pregão'), h('th', { class: 'num' }, 'No pregão'),
+        h('th', { class: 'num', title: 'Volume financeiro dividido pela quantidade negociada nos 90 dias corridos até o último pregão' }, 'Média de 90 dias'),
+        h('th', { class: 'num' }, 'Contra a média'), h('th', null, 'Faixa de 52 semanas'),
+        h('th', { class: 'num', title: 'Volume financeiro médio por pregão nos últimos 21 pregões; dia sem negócio conta como zero' }, 'Giro médio, 21 pregões'),
+        h('th', { class: 'num', title: 'Volume financeiro médio por pregão nos últimos 63 pregões; dia sem negócio conta como zero' }, '63 pregões'),
+        h('th', { class: 'num', title: 'Pregões em que o papel teve negócio, entre os últimos 63' }, 'Dias com negócio'))),
+      h('tbody', null, rows.map(([tk, st, q]) => h('tr', null,
+        h('td', { class: 'tk' }, tk),
+        h('td', { class: 'num rep' }, F.num(q.px, 2)),
+        h('td', { class: q.dt < last ? 'muted' : null, title: q.dt < last ? 'Sem negócio no pregão mais recente' : null }, F.date(q.dt)),
+        h('td', { class: 'num ' + (st.prev && q.px < st.prev ? 'neg' : 'calc'), title: st.prev ? `Contra o fechamento de ${F.date(st.dtPrev)}, de R$ ${F.num(st.prev, 2)}` : null },
+          st.prev ? F.delta(q.px / st.prev - 1) : F.DASH),
+        h('td', { class: 'num calc', title: st.dias90 ? `${F.plural(st.dias90, 'pregão', 'pregões')} com negócio na janela` : null }, F.ok(st.media90) ? F.num(st.media90, 2) : F.DASH),
+        h('td', { class: 'num ' + (F.ok(st.media90) && q.px < st.media90 ? 'neg' : 'calc') }, F.ok(st.media90) ? F.delta(q.px / st.media90 - 1) : F.DASH),
+        h('td', null, rangeBar(q.px, st.min52, st.max52)),
+        h('td', { class: 'num calc' }, F.ok(st.giro21) ? F.brl(st.giro21, false) : F.DASH),
+        h('td', { class: 'num calc' }, F.ok(st.giro63) ? F.brl(st.giro63, false) : F.DASH),
+        h('td', { class: 'num calc' }, st.pregoes63 ? `${st.dias63} de ${st.pregoes63}` : F.DASH)))));
+    // Notas por papel: faixa com menos de 52 semanas de dados, salto de preço e categoria especial de negociação.
+    const day = (d) => Date.parse(d) / 864e5;
+    const curta = rows.filter(([, st, q]) => st.desde && !st.quebra && day(q.dt) - day(st.desde) < 350).map(([tk, st]) => `${tk} desde ${F.date(st.desde)}`);
+    const saltos = rows.filter(([, st]) => st.quebra).map(([tk, st]) => `${tk} teve um salto de mais de 60% entre dois fechamentos em ${F.date(st.quebra)} (grupamento, desdobramento ou movimento extremo): `
+      + 'média e faixa contam só os pregões a partir dele.');
+    const especiais = rows.filter(([, st]) => SITUACAO_B3[st.bdi]).map(([tk, st]) => `A B3 negocia ${tk} na categoria de companhia ${SITUACAO_B3[st.bdi]}.`);
+    return block({ title: 'Negociação na B3', unit: 'R$ por ação; giro em R$ por pregão', flush: true, scrollX: true, body: table,
+      foot: 'Fonte: B3, cotações históricas do mercado à vista (lote-padrão), sem ajuste por proventos. Média de 90 dias: volume financeiro dividido pela quantidade negociada nos 90 dias '
+        + 'corridos até o último pregão. Giro médio: volume financeiro por pregão; dia sem negócio conta como zero.'
+        + (curta.length ? ` A base tem menos de 52 semanas de pregões: a faixa conta ${curta.join(', ')}.` : '')
+        + [...saltos, ...especiais].map((x) => ' ' + x).join('') });
   }
 
   /** O pregão do dia para os códigos da companhia (só com as cotações do dia ligadas). */
@@ -297,12 +381,7 @@ export async function mount(el, ctx, route) {
     if (!L.isOn()) return null;
     const rows = e.tks.map((tk) => [tk, S.live.rows.get(tk)]).filter(([, q]) => q);
     if (!rows.length) return null;
-    const range = (q) => {
-      if (!(q.hi > 0) || !(q.lo > 0) || q.hi <= q.lo) return F.DASH;
-      const pos = Math.max(0, Math.min(1, (q.px - q.lo) / (q.hi - q.lo)));
-      return h('span', { class: 'rng', title: `Mínima de R$ ${F.num(q.lo, 2)} e máxima de R$ ${F.num(q.hi, 2)} em 52 semanas; o último preço está a ${F.pct(pos, 0)} do caminho` },
-        F.num(q.lo, 2), h('i', null, h('b', { style: { left: `${(pos * 100).toFixed(1)}%` } })), F.num(q.hi, 2));
-    };
+    const range = (q) => rangeBar(q.px, q.lo, q.hi);
     const table = h('table', { class: 't' },
       h('thead', null, h('tr', null, h('th', null, 'Código'), h('th', { class: 'num' }, 'Último (R$)'), h('th', { class: 'num' }, 'Dia'), h('th', { class: 'num' }, 'Fech. anterior'),
         h('th', { class: 'num' }, 'Contra a máxima'), h('th', null, 'Faixa de 52 semanas'), h('th', { class: 'num' }, 'Giro médio'), h('th', null, 'Negócio'))),
@@ -328,7 +407,8 @@ export async function mount(el, ctx, route) {
     const cell = (tk) => {
       const q = S.quote(e, tk), base = S.baseQuote(e, tk)?.px;
       const inp = h('input', { class: 'cellin', inputmode: 'decimal', value: q ? F.num(q.px, 2) : '', placeholder: base != null ? F.num(base, 2) : 'digite',
-        title: q?.src === 'live' ? `Último negócio de ${F.dhm(q.t)}` : q?.src === 'cvm' ? `Fechamento de ${F.date(q.dt)}` : q ? 'Cotação digitada por você' : 'Sem cotação: digite',
+        title: q?.src === 'live' ? `Último negócio de ${F.dhm(q.t)}` : q?.src === 'b3' ? `Fechamento de ${F.date(q.dt)} na B3`
+          : q?.src === 'cvm' ? `Fechamento de ${F.date(q.dt)}, pelo preço que os fundos informaram à CVM` : q ? 'Cotação digitada por você' : 'Sem cotação: digite',
         'aria-label': `Cotação de ${tk}, em reais por ação` });
       inp.addEventListener('change', () => {
         const x = F.parse(inp.value);
@@ -362,12 +442,11 @@ export async function mount(el, ctx, route) {
       h('colgroup', null, h('col'), h('col', { style: { width: '112px' } }), h('col', { style: { width: '84px' } }), h('col', { style: { width: '104px' } })),
       h('thead', null, h('tr', null, h('th', { scope: 'col' }, 'Classe'), h('th', { class: 'num', scope: 'col' }, 'Ações'), h('th', { class: 'num', scope: 'col' }, 'Cotação (R$)'), h('th', { class: 'num', scope: 'col' }, 'Valor'))),
       h('tbody', null, rows));
-    const dtq = !v ? (L.state.phase === 'on' ? 'Sem negócio recente na planilha de cotações e sem fechamento na CVM. Digite a cotação para calcular. '
-      : 'A CVM não tem cotação recente desta ação: poucos fundos a carregam. Ligue as cotações do dia ou digite a cotação para calcular. ')
-      : v.manual ? 'Com cotação digitada por você. '
-        : v.src === 'live' ? `Último negócio de ${F.dhm(v.t)}${S.live.delay ? `, com atraso de ${S.live.delay} minutos` : ''} (Google Finance, pela sua planilha). `
-          : v.src === 'misto' ? `Parte das classes pelo pregão do dia, parte pelo fechamento de ${F.date(v.dt)} da CVM. `
-            : `Cotações de fechamento de ${F.date(v.dt)} (CVM, carteiras de fundos). `;
+    const semBase = S.hasB3 ? 'sem negócio na B3 nos últimos cem dias e sem preço nas carteiras de fundos (CVM)' : 'sem fechamento na CVM';
+    const dtq = !v ? (L.state.phase === 'on' ? `Sem negócio recente na planilha de cotações e ${semBase}. Digite a cotação para calcular. `
+      : S.hasB3 ? 'Sem negócio na B3 nos últimos cem dias e sem preço nas carteiras de fundos (CVM). Ligue as cotações do dia ou digite a cotação para calcular. '
+        : 'A CVM não tem cotação recente desta ação: poucos fundos a carregam. Ligue as cotações do dia ou digite a cotação para calcular. ')
+      : L.sourceNote(v);
     return block({
       title: 'Do valor de mercado ao valor da firma', unit: F.unitLabel(), flush: true, scrollX: true, body: table,
       foot: dtq + 'Células amarelas aceitam outra cotação e recalculam tudo. '
@@ -435,6 +514,7 @@ export async function mount(el, ctx, route) {
         aud.length ? [' ', h('a', { href: `#${route.key}-conferencias`, title: 'O que o terminal conferiu nos números desta companhia' }, audLine())] : null),
       noFin ? note('Esta companhia não tem demonstrações financeiras na base da CVM desde 2010.') : null,
       pregao(),
+      b3Block(),
       h('div', { class: 'cells c2' }, noFin ? null : chartHistory(), about()),
       h('div', { class: 'cells c11' }, chartPrice(), noFin ? null : chartMargins()),
       h('div', { class: 'cells c11' }, bridge(), noFin ? null : chartQuarters()),

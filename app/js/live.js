@@ -223,13 +223,30 @@ export async function init() {
 
 /** Frase sobre as cotações em uso, para notas de fonte. `cobertura` vem de meta.json. */
 export function stamp(cobertura) {
-  const lv = S.live;
+  const lv = S.live, b3 = cobertura.cotacao_b3;
   if (state.phase === 'on' && lv.last != null) {
     return `Cotações do pregão de ${F.date(F.spDay(lv.last))}, último negócio às ${F.hm(lv.last)}`
       + (lv.delay ? `, com atraso de ${lv.delay} minutos` : '') + ' (Google Finance, pela sua planilha); onde não há negócio recente vale o fechamento de '
-      + `${F.date(cobertura.cotacao)} da CVM`;
+      + (b3 ? `${F.date(b3)} da B3` : `${F.date(cobertura.cotacao)} da CVM`);
   }
-  return `Cotações de fechamento de ${F.date(cobertura.cotacao)} (CVM, carteiras de fundos)`;
+  return closeStamp(cobertura);
+}
+
+/** Frase sobre os fechamentos da base: o oficial da B3 quando o arquivo dela foi carregado, senão o de fim de mês da CVM. */
+export function closeStamp(cobertura) {
+  return cobertura.cotacao_b3 ? `Cotações de fechamento de ${F.date(cobertura.cotacao_b3)} (B3, fechamento oficial do pregão; papel sem negócio em cem dias usa o fim de mês da CVM)`
+    : `Cotações de fechamento de ${F.date(cobertura.cotacao)} (CVM, carteiras de fundos)`;
+}
+
+/** De onde vem o valor de mercado de uma companhia (`v` = store.valuation), em uma frase com ponto final. */
+export function sourceNote(v) {
+  if (!v) return '';
+  if (v.manual) return 'Com cotação digitada por você. ';
+  if (v.src === 'live') return `Último negócio de ${F.dhm(v.t)}${S.live.delay ? `, com atraso de ${S.live.delay} minutos` : ''} (Google Finance, pela sua planilha). `;
+  if (v.src === 'misto') return `Parte das classes pelo pregão do dia, parte pelo fechamento de ${F.date(v.dt)}. `;
+  if (v.src === 'b3') return `Fechamento oficial de ${F.date(v.dt)} (B3). `;
+  if (v.src === 'fech') return `Fechamento da B3 e, na classe sem negócio recente, preço de fim de mês das carteiras de fundos (CVM); a cotação mais antiga é de ${F.date(v.dt)}. `;
+  return `Cotações de fechamento de ${F.date(v.dt)} (CVM, carteiras de fundos). `;
 }
 
 /** As cotações do dia estão ligadas e com preços? */

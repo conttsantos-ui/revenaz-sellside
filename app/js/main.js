@@ -175,7 +175,8 @@ function quotePop(pop, close) {
   const go = async (fn) => { close(); await fn(); };
   const lines = [];
   if (st.phase === 'unavailable') {
-    lines.push(h('p', null, coverage?.cotacao ? `Em uso: fechamento de ${F.date(coverage.cotacao)}, calculado das carteiras de fundos que a CVM publica. ` : '',
+    lines.push(h('p', null, coverage?.cotacao ? (coverage.cotacao_b3 ? `Em uso: fechamento oficial de ${F.date(coverage.cotacao_b3)} na B3. `
+      : `Em uso: fechamento de ${F.date(coverage.cotacao)}, calculado das carteiras de fundos que a CVM publica. `) : '',
       'As cotações do dia dependem do conector Google Sheets e só funcionam com o terminal aberto no claude.ai, na sua conta. Aqui você ainda pode digitar a cotação nas células amarelas.'));
   } else if (st.phase === 'on') {
     const n = lv.rows.size, hoje = lv.last != null ? [...lv.rows.values()].filter((q) => q.d === F.spDay(lv.last)).length : 0;
@@ -185,7 +186,8 @@ function quotePop(pop, close) {
   } else if (st.phase === 'error') {
     lines.push(h('p', { class: 'qwarn' }, st.error?.text || 'Não foi possível ler a planilha.'));
   } else {
-    lines.push(h('p', null, coverage?.cotacao ? `Em uso: fechamento de ${F.date(coverage.cotacao)} (CVM, carteiras de fundos). ` : '',
+    lines.push(h('p', null, coverage?.cotacao ? (coverage.cotacao_b3 ? `Em uso: fechamento oficial de ${F.date(coverage.cotacao_b3)} na B3. `
+      : `Em uso: fechamento de ${F.date(coverage.cotacao)} (CVM, carteiras de fundos). `) : '',
       'Ligue para trazer o último negócio de cada ação da B3, com atraso de 15 minutos, e recalcular valor de mercado, valor da firma e múltiplos em todas as páginas.'));
   }
   if (st.phase !== 'unavailable') {

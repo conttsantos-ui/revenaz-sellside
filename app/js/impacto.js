@@ -107,8 +107,10 @@ export function impact(buyer, target, terms) {
  *               (10% do patrimônio líquido da compradora): assembleia da compradora.
  *  - 'recesso': art. 256, II e § 2º — preço acima de uma vez e meia o maior entre patrimônio líquido e lucro
  *               capitalizado (no máximo 15 vezes) do alvo: assembleia e direito de retirada. Alvo fechado não tem
- *               cotação; o patrimônio a preços de mercado depende de laudo, e o contábil entra como aproximação.
- *               `parcial` avisa que só uma das duas referências foi informada.
+ *               cotação; no listado, `target.cap90` (valor do capital pela cotação média de 90 dias, em R$ mil) entra
+ *               como terceira referência e `cotacao` diz que entrou. O patrimônio a preços de mercado depende de
+ *               laudo, e o contábil entra como aproximação. `parcial` avisa que só uma das duas referências
+ *               contábeis foi informada.
  *  - 'cade':    Lei 12.529, art. 88 — um grupo com R$ 750 milhões e outro com R$ 75 milhões de faturamento bruto no
  *               Brasil (pisos em terms.cadeMaior e terms.cadeMenor); a receita líquida consolidada entra como aproximação.
  */
@@ -122,11 +124,14 @@ export function triggers(buyer, target, terms) {
     const share = pos(buyer.pl) ? d.price / buyer.pl : null;
     out.push({ id: 'age', on: share == null ? null : share >= RELEVANTE, share, why: share == null ? 'sem_pl' : null });
     const refPl = ok(target.pl) ? Math.max(0, target.pl) : null, refLl = ok(target.ll) ? Math.max(0, LUCRO_VEZES * target.ll) : null;
-    if (refPl == null && refLl == null) out.push({ id: 'recesso', on: null, why: 'sem_base' });
+    // Alvo listado: o valor do capital pela cotação média de 90 dias (art. 256, II, a) entra como terceira referência.
+    const refCot = pos(target.cap90) ? target.cap90 : null;
+    if (refPl == null && refLl == null && refCot == null) out.push({ id: 'recesso', on: null, why: 'sem_base' });
     else {
-      const base = Math.max(refPl ?? 0, refLl ?? 0);
+      const base = Math.max(refPl ?? 0, refLl ?? 0, refCot ?? 0);
       out.push({ id: 'recesso', on: d.eq100 > VEZ_E_MEIA * base, base, ratio: base > 0 ? d.eq100 / base : null,
-        por: base === 0 ? 'nenhum' : base === refPl ? 'pl' : 'lucro', parcial: refPl == null || refLl == null });
+        por: base === 0 ? 'nenhum' : base === refCot ? 'cotacao' : base === refPl ? 'pl' : 'lucro',
+        parcial: refPl == null || refLl == null, cotacao: refCot != null });
     }
   }
   const big = terms.cadeMaior ?? CADE_MAIOR, small = terms.cadeMenor ?? CADE_MENOR;

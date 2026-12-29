@@ -158,3 +158,17 @@ def test_compradora_a_partir_do_indice():
     assert b == dict(cap=10, ev=12, rec=8, ebitda=2, ll=1, dl=3, pl=5, cx=4, geral=True)
     f = run("I.buyerOf({ tpl: 'f', v: null, rec: 8, ebitda: 2, llc: 1, dl: 3, plc: 5, cx: 4 })")
     assert f["cap"] is None and f["ebitda"] is None and f["dl"] is None and f["geral"] is False
+
+
+def test_alvo_listado_compara_com_a_cotacao_media_de_90_dias():
+    # valor do capital pela média de 90 dias acima das referências contábeis: é ele que decide
+    com = {x["id"]: x for x in run("I.triggers(B, T, K)", target={"cap90": 600_000})}["recesso"]
+    assert com["por"] == "cotacao" and com["base"] == 600_000 and com["cotacao"] is True and com["on"] is False
+    # abaixo das referências contábeis não muda a base, mas fica dito que entrou na comparação
+    baixo = {x["id"]: x for x in run("I.triggers(B, T, K)", target={"cap90": 100_000})}["recesso"]
+    assert baixo["por"] == "lucro" and baixo["base"] == 450_000 and baixo["cotacao"] is True
+    # alvo fechado: sem cotação
+    assert {x["id"]: x for x in run("I.triggers(B, T, K)")}["recesso"]["cotacao"] is False
+    # só a cotação já permite a comparação
+    so = {x["id"]: x for x in run("I.triggers(B, T, K)", target={"ll": None, "pl": None, "cap90": 200_000})}["recesso"]
+    assert so["on"] is True and so["por"] == "cotacao" and so["ratio"] == pytest.approx(380 / 200) and so["parcial"] is True

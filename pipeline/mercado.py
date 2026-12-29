@@ -7,7 +7,10 @@ Saída (tabelas DuckDB):
 
 - ``empresa_ticker``  códigos de negociação vigentes de cada companhia
 - ``preco_mensal``    cotação de fechamento de fim de mês por código
-- ``cotacao``         última cotação de cada código vigente
+- ``cotacao_cvm``     última cotação de fim de mês de cada código vigente
+- ``b3_fechamento``   fechamento diário oficial de cada código vigente (quando há arquivo da B3)
+- ``b3_resumo``       por código: fechamento, média de 90 dias, giro médio e faixa de 52 semanas
+- ``cotacao``         cotação em uso de cada código: a da B3 quando existe e é mais nova, senão a de fim de mês
 - ``unit``            composição das units (quantas ON e PN cada uma representa)
 - ``detentor``        posição de cada fundo em cada ação, no último mês fora do sigilo
 """
@@ -18,12 +21,19 @@ import re
 
 import duckdb
 
-from . import config
+from . import b3, config
 from .util import log
 
 W = config.WAREHOUSE / "cvm"
 CDA = W / "cda"
 REF = config.ROOT / "pipeline" / "ref" / "tickers.csv"
+B3_GLOB = str(config.WAREHOUSE / "b3" / "cotahist_*.parquet")
+B3_STALE_DAYS = 100     # papel sem negócio há mais tempo que isto não tem cotação em uso (mesma régua das carteiras)
+CONFERE_DIAS = 10       # o último negócio até o fim do mês vale para a conferência se for de até tantos dias antes
+FRESH_DAYS = 7          # cotação a até uma semana da mais recente da base conta como atual na receita do valor de mercado
+# Trava de leitura do arquivo da B3: com pelo menos B3_TRAVA_PARES papéis comparados, B3_TRAVA_MIN deles têm de
+# fechar a até B3_TRAVA_TOL do preço que os fundos informaram à CVM para o mesmo fim de mês.
+B3_TRAVA_PARES, B3_TRAVA_MIN, B3_TRAVA_TOL = 30, 0.8, 0.05
 
 # Raiz de quatro posições + classe: 3 ON, 4 a 8 PN (PN, PNA, PNB…), 11 unit, 31 a 35 BDR.
 TICKER = r"^[A-Z][A-Z0-9]{3}([3-8]|11|3[1-5])$"
@@ -105,6 +115,123 @@ def cap_recipe(on, pn, total, treasury, quotes: dict, unit: tuple[int, int] | No
     if single:
         return [(single, (on + pn) * out)], True
     return None
+
+
+def peso(fonte: str | None, fundos, giro) -> float:
+    """
+    Desempate entre códigos da mesma classe na receita do valor de mercado: o giro na B3 quando o fechamento é
+    dela (sempre à frente dos de fim de mês), senão quantos fundos informam o papel. A página repete a regra
+    (app/js/store.js, valuation).
+    """
+    return 1e6 + (giro or 0) if fonte == "b3" else float(fundos or 0)
+
+
+def recente(dt, ultimo) -> bool:
+    """A cotação é atual? Vale a do pregão mais recente da base e as de até uma semana antes dele."""
+    return ultimo is not None and dt is not None and (ultimo - dt).days <= FRESH_DAYS
+
+
+def b3_cotacoes(con: duckdb.DuckDBPyConnection, glob: str | None = None) -> int:
+    """
+    Põe o fechamento oficial da B3 por cima do fechamento de fim de mês das carteiras de fundos.
+
+    Lê ``cotahist_*.parquet`` e precisa de ``raiz`` (raiz do código → companhia), ``empresa_ticker`` e
+    ``cotacao_cvm``. Cria:
+
+    - ``b3_fechamento``  série diária dos códigos vigentes (quando o código muda, a série continua sob o atual)
+    - ``b3_resumo``      por código: ver ``b3.resumo``; ``bdi`` é a situação do papel no último pregão
+    - ``b3_confere``     o fechamento da B3 no fim do mês contra o preço que os fundos informaram à CVM
+    - ``cotacao``        a cotação em uso, com ``fonte`` ('b3' ou 'cvm') e ``giro`` (R$ por dia, só da B3)
+
+    A B3 vale sempre que o papel tem negócio nos últimos 100 dias e o arquivo dela alcança a data da CVM: o
+    preço dos fundos é o do último negócio, e a B3 diz de quando ele é. Sem arquivo da B3, ``cotacao`` é a
+    ``cotacao_cvm``; idem se o arquivo não passar na trava de leitura (menos de ``B3_TRAVA_MIN`` dos papéis
+    comparados a até ``B3_TRAVA_TOL`` do preço dos fundos). Devolve quantos códigos ficaram com a B3.
+    """
+    import glob as _glob
+    glob = glob or B3_GLOB
+    con.execute("""CREATE OR REPLACE TABLE b3_resumo (cd_cvm INTEGER, ticker VARCHAR, classe VARCHAR, dt DATE, px DOUBLE,
+        px_ant DOUBLE, dt_ant DATE, media90 DOUBLE, dias90 INTEGER, giro21 DOUBLE, giro63 DOUBLE, dias63 INTEGER,
+        pregoes63 INTEGER, max52 DOUBLE, min52 DOUBLE, desde DATE, quebra DATE, bdi VARCHAR)""")
+    con.execute("CREATE OR REPLACE TABLE b3_fechamento (cd_cvm INTEGER, ticker VARCHAR, dt DATE, preco DOUBLE, volume DOUBLE)")
+    con.execute("""CREATE OR REPLACE TABLE b3_confere (cd_cvm INTEGER, ticker VARCHAR, dt_cvm DATE, px_cvm DOUBLE,
+        dt_b3 DATE, px_b3 DOUBLE, dif DOUBLE)""")
+    fim = None
+    if _glob.glob(glob):
+        pregoes = [r[0] for r in con.execute(f"SELECT DISTINCT dt FROM '{glob}' ORDER BY dt").fetchall()]
+        fim = pregoes[-1] if pregoes else None
+        # Papel da companhia = mesma raiz (qualquer versão do formulário cadastral) e mesmo sufixo de um código vigente.
+        rows = con.execute(f"""
+            SELECT t.cd_cvm, t.ticker, t.classe, d.dt, d.fechamento, d.maxima, d.minima, d.quantidade, d.volume, d.bdi
+            FROM '{glob}' d JOIN raiz r ON r.raiz = substr(d.ticker, 1, 4)
+            JOIN empresa_ticker t ON t.cd_cvm = r.cd_cvm AND substr(t.ticker, 5) = substr(d.ticker, 5)
+            WHERE regexp_matches(d.ticker, '{TICKER}')
+            ORDER BY t.cd_cvm, t.ticker, d.dt
+        """).fetchall()
+        series: dict[tuple, dict] = {}
+        for cd, tk, cl, d, px, hi, lo, qt, vol, bdi in rows:
+            # código antigo e novo no mesmo dia não acontece; por garantia, fica o registro de maior volume
+            day = series.setdefault((cd, tk, cl), {})
+            if d not in day or vol > day[d][5]:
+                day[d] = (d, px, hi, lo, qt, vol, bdi)
+        cvm = {(cd, tk): (d, px) for cd, tk, d, px in con.execute("SELECT cd_cvm, ticker, dt, preco FROM cotacao_cvm").fetchall()}
+        out, daily, confere = [], [], []
+        for (cd, tk, cl), day in series.items():
+            pts = [day[d] for d in sorted(day)]
+            r = b3.resumo(pts, pregoes)
+            if not r or (fim - r["dt"]).days > B3_STALE_DAYS:
+                continue
+            out.append((cd, tk, cl, r["dt"], r["px"], r["px_ant"], r["dt_ant"], r["media90"], r["dias90"], r["giro21"], r["giro63"],
+                        r["dias63"], r["pregoes63"], r["max52"], r["min52"], r["desde"], r["quebra"], pts[-1][6]))
+            daily += [(cd, tk, pt[0], pt[1], pt[5]) for pt in pts]
+            ref = cvm.get((cd, tk))
+            if ref and ref[1] and ref[1] > 0:
+                # Os fundos informam a posição do último dia do mês pelo preço do último negócio até ali.
+                same = [pt for pt in pts if pt[0] <= ref[0] and (ref[0] - pt[0]).days <= CONFERE_DIAS]
+                if same:
+                    confere.append((cd, tk, ref[0], ref[1], same[-1][0], same[-1][1], same[-1][1] / ref[1] - 1))
+        # Trava de leitura: as duas fontes são independentes e, lido direito, o arquivo confere em quase todos os papéis.
+        # Se a maioria diverge, o problema é o arquivo ou a leitura dele: a rodada fica só com a CVM.
+        perto = sum(1 for c in confere if abs(c[6]) <= B3_TRAVA_TOL)
+        if len(confere) >= B3_TRAVA_PARES and perto < B3_TRAVA_MIN * len(confere):
+            log(f"mercado: ATENÇÃO, o fechamento da B3 só confere com as carteiras de fundos em {perto} de {len(confere)} papéis; "
+                "o arquivo parece fora do leiaute esperado. As cotações da B3 ficam fora desta rodada e a base segue com o fim de mês da CVM.")
+            out, daily, confere = [], [], []
+        if out:
+            con.executemany("INSERT INTO b3_resumo VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", out)
+            _bulk(con, "b3_fechamento", daily)
+        if confere:
+            con.executemany("INSERT INTO b3_confere VALUES (?, ?, ?, ?, ?, ?, ?)", confere)
+    con.execute("""
+        CREATE OR REPLACE TABLE cotacao AS
+        WITH j AS (
+            SELECT coalesce(b.cd_cvm, c.cd_cvm) AS cd_cvm, coalesce(b.ticker, c.ticker) AS ticker,
+                   coalesce(b.classe, c.classe) AS classe,
+                   b.dt IS NOT NULL AND (c.dt IS NULL OR b.dt >= c.dt OR ?::DATE >= c.dt) AS usa_b3,
+                   b.px, b.dt AS dt_b3, c.preco AS px_cvm, c.dt AS dt_cvm, coalesce(c.fundos, 0) AS fundos,
+                   coalesce(b.giro63, b.giro21) AS giro
+            FROM b3_resumo b FULL JOIN cotacao_cvm c ON c.cd_cvm = b.cd_cvm AND c.ticker = b.ticker
+        )
+        SELECT cd_cvm, ticker, classe, CASE WHEN usa_b3 THEN px ELSE px_cvm END AS preco,
+               CASE WHEN usa_b3 THEN dt_b3 ELSE dt_cvm END AS dt, fundos,
+               CASE WHEN usa_b3 THEN 'b3' ELSE 'cvm' END AS fonte, CASE WHEN usa_b3 THEN giro END AS giro
+        FROM j
+    """, [fim])
+    return con.execute("SELECT count(*) FROM cotacao WHERE fonte = 'b3'").fetchone()[0]
+
+
+def _bulk(con: duckdb.DuckDBPyConnection, table: str, rows: list[tuple]) -> None:
+    """Carga da série diária (cd_cvm, código, data, preço, volume) por arquivo temporário: linha a linha é lento."""
+    import os
+    import tempfile
+    with tempfile.NamedTemporaryFile("w", suffix=".csv", delete=False, encoding="utf-8", newline="") as fh:
+        _csv.writer(fh).writerows(rows)
+        name = fh.name
+    try:
+        con.execute(f"INSERT INTO {table} SELECT * FROM read_csv('{name}', header=false, columns={{'cd_cvm': 'INTEGER', "
+                    "'ticker': 'VARCHAR', 'dt': 'DATE', 'preco': 'DOUBLE', 'volume': 'DOUBLE'}) ORDER BY ticker, dt")
+    finally:
+        os.unlink(name)
 
 
 def _overrides() -> list[tuple[str, int]]:
@@ -225,12 +352,15 @@ def build(con: duckdb.DuckDBPyConnection) -> None:
            AND quantile_cont(c.vl / c.qt, 0.75) - quantile_cont(c.vl / c.qt, 0.25) <= {MAX_SPREAD} * median(c.vl / c.qt)
     """)
     con.execute("""
-        CREATE OR REPLACE TABLE cotacao AS
+        CREATE OR REPLACE TABLE cotacao_cvm AS
         SELECT p.cd_cvm, p.ticker, t.classe, p.preco, p.dt, p.fundos
         FROM preco_mensal p JOIN empresa_ticker t USING (cd_cvm, ticker)
         WHERE p.dt >= (SELECT max(dt) FROM preco_mensal) - INTERVAL 100 DAY
         QUALIFY row_number() OVER (PARTITION BY p.ticker ORDER BY p.dt DESC) = 1
     """)
+    n_b3 = b3_cotacoes(con)
+    n_all = con.execute("SELECT count(*) FROM cotacao").fetchone()[0]
+    log(f"mercado: {n_all} códigos com cotação" + (f", {n_b3} pelo fechamento diário da B3" if n_b3 else " (fim de mês, CVM)"))
 
     # ------------------------------------------------------------------ fundos detentores
     registry = all((W / f).exists() for f in ("fundo_classe.parquet", "fundo_ids.parquet", "fundo_registro.parquet"))

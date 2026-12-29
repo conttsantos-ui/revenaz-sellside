@@ -58,6 +58,11 @@ def _pct(x: float) -> str:
     return f"{x * 100:.1f}".replace(".", ",") + "%"
 
 
+def _num(x: float, casas: int = 2) -> str:
+    """Número com vírgula decimal e ponto de milhar."""
+    return f"{x:,.{casas}f}".replace(",", "X").replace(".", ",").replace("X", ".")
+
+
 def _brl(mil: float) -> str:
     """R$ mil → texto curto."""
     v = abs(mil) * 1e3
@@ -75,10 +80,19 @@ def _list(parts: list[str], limit: int = 4) -> str:
     return ", ".join(parts[:limit]) + (f" e mais {len(parts) - limit}" if len(parts) > limit else "")
 
 
-def price_bases(con: duckdb.DuckDBPyConnection) -> dict[str, str]:
+def _columns(con: duckdb.DuckDBPyConnection, table: str) -> set[str]:
+    return {r[0] for r in con.execute(
+        "SELECT column_name FROM information_schema.columns WHERE table_name = ?", [table]).fetchall()}
+
+
+def price_bases(con: duckdb.DuckDBPyConnection, fonte: str | None = None) -> dict[str, str]:
     """
     Códigos cuja cotação ainda está na base anterior a um grupamento ou desdobramento: ``{código: 'antes'}``.
     Só entram companhias com evento (``acoes_fator``); as demais não têm o que conferir.
+
+    Julga a cotação em uso: a série diária da B3 quando é dela o fechamento (emendada na mensal das carteiras de
+    fundos, que vai mais longe no tempo), senão a mensal. Com ``fonte='cvm'`` julga sempre a mensal: é a base das
+    carteiras de fundos, que têm a data delas e não a do último pregão.
     """
     tables = {r[0] for r in con.execute("SELECT table_name FROM information_schema.tables").fetchall()}
     if "preco_mensal" not in tables or "empresa" not in tables:
@@ -93,12 +107,65 @@ def price_bases(con: duckdb.DuckDBPyConnection) -> dict[str, str]:
         if cd in events:
             series[tk].append((d, px))
             owner[tk] = cd
+    if fonte != "cvm" and "b3_fechamento" in tables and "cotacao" in tables and "fonte" in _columns(con, "cotacao"):
+        daily: dict[str, list] = defaultdict(list)
+        for cd, tk, d, px in con.execute("""
+            SELECT f.cd_cvm, f.ticker, f.dt, f.preco
+            FROM b3_fechamento f JOIN cotacao c ON c.cd_cvm = f.cd_cvm AND c.ticker = f.ticker AND c.fonte = 'b3'
+            ORDER BY f.ticker, f.dt
+        """).fetchall():
+            if cd in events:
+                daily[tk].append((d, px))
+                owner[tk] = cd
+        for tk, pts in daily.items():
+            series[tk] = [pt for pt in series.get(tk, []) if pt[0] < pts[0][0]] + pts
     out = {}
     for tk, pts in series.items():
         t0, k = events[owner[tk]]
         if acoes.price_basis(pts, t0, k) == "antes":
             out[tk] = "antes"
     return out
+
+
+CONFERE_TOL = 0.015     # fechamento da B3 e preço informado pelos fundos no mesmo fim de mês: diferença aceita
+B3_PARADA = 7           # dias sem negócio, contados do último pregão, a partir dos quais a ação é "pouco negociada"
+
+
+def b3_verdict(tk: str, dt: date, fundos: int, ultimo: date | None, confere: tuple | None,
+               quebra: date | None = None, bdi: str | None = None) -> tuple[str, str]:
+    """
+    Veredito da cotação quando ela é o fechamento oficial da B3: ``(nível, frase)``.
+
+    ``confere`` = (data da CVM, preço dos fundos, data do negócio na B3, fechamento da B3, diferença): o fechamento
+    do fim do mês contra o preço que os fundos informaram à CVM para a mesma data. São duas fontes independentes;
+    quando não batem, alguma coisa mudou no papel (provento, grupamento, troca de código) ou há erro numa delas.
+    """
+    from . import b3
+
+    texto = f"Fechamento de {_dia(dt)} na B3 ({tk})."
+    nivel = "ok"
+    if ultimo and (ultimo - dt).days > B3_PARADA:
+        nivel = "nota"
+        texto = (f"Último negócio na B3 em {_dia(dt)} ({tk}), antes do pregão mais recente ({_dia(ultimo)}): ação pouco "
+                 "negociada, o preço pode não refletir o valor de hoje.")
+    if confere:
+        dt_cvm, px_cvm, dt_b3, px_b3, dif = confere
+        if abs(dif) <= CONFERE_TOL:
+            texto += (f" Confere com as carteiras de fundos: em {_mes(dt_cvm)} a B3 fechou a R$ {_num(px_b3, 2)} e "
+                      f"{fundos} fundos informaram R$ {_num(px_cvm, 2)} à CVM.")
+        else:
+            nivel = "atencao"
+            texto += (f" Não confere com as carteiras de fundos: em {_mes(dt_cvm)} a B3 fechou a R$ {_num(px_b3, 2)} e "
+                      f"{fundos} fundos informaram R$ {_num(px_cvm, 2)} à CVM ({_pct(abs(dif))} de diferença). Veja se houve "
+                      "provento, grupamento ou troca de código no período.")
+    else:
+        texto += " Sem preço de fundos na CVM para conferir: menos de três fundos informam o papel."
+    if quebra:
+        texto += (f" Salto de mais de 60% entre dois fechamentos em {_dia(quebra)} (grupamento, desdobramento ou movimento "
+                  "extremo): a média de 90 dias e a faixa de 52 semanas contam só os pregões a partir dele.")
+    if bdi and bdi != "02" and bdi in b3.BDI:
+        texto += f" A B3 negocia o papel na categoria de companhia {b3.BDI[bdi]}."
+    return nivel, texto
 
 
 def _period_note(items: list | None) -> str:
@@ -351,27 +418,81 @@ def build(con: duckdb.DuckDBPyConnection) -> None:
     # ------------------------------------------------------------------ cotação
     old_basis = price_bases(con)
     quotes: dict[int, list] = defaultdict(list)
-    last_px = None
+    last_px = last_b3 = None
+    b3_extra: dict[str, tuple] = {}
+    confere: dict[str, tuple] = {}
     tables = {r[0] for r in con.execute("SELECT table_name FROM information_schema.tables").fetchall()}
     if "cotacao" in tables:
-        for cd, tk, dt, nf in con.execute("SELECT cd_cvm, ticker, dt, fundos FROM cotacao ORDER BY cd_cvm, fundos DESC").fetchall():
-            quotes[cd].append((tk, dt, nf))
+        sourced = "fonte" in _columns(con, "cotacao")
+        # A primeira cotação de cada companhia é a da classe mais negociada; no empate, a mais recente e depois o código
+        # (sem isso a ordem muda de uma rodada para outra e a frase troca de companhia).
+        for cd, tk, dt, nf, fonte, giro in con.execute(
+                "SELECT cd_cvm, ticker, dt, fundos, fonte, giro FROM cotacao "
+                "ORDER BY cd_cvm, fonte = 'b3' DESC, giro DESC NULLS LAST, fundos DESC, dt DESC, ticker"
+                if sourced else "SELECT cd_cvm, ticker, dt, fundos, 'cvm', NULL FROM cotacao ORDER BY cd_cvm, fundos DESC, dt DESC, ticker").fetchall():
+            quotes[cd].append((tk, dt, nf, fonte, giro))
             last_px = dt if last_px is None or dt > last_px else last_px
+            if fonte == "b3":
+                last_b3 = dt if last_b3 is None or dt > last_b3 else last_b3
+        if sourced and "b3_resumo" in tables:
+            b3_extra = {tk: (quebra, bdi) for tk, quebra, bdi in con.execute("SELECT ticker, quebra, bdi FROM b3_resumo").fetchall()}
+        if sourced and "b3_confere" in tables:
+            confere = {r[0]: r[1:] for r in con.execute("SELECT ticker, dt_cvm, px_cvm, dt_b3, px_b3, dif FROM b3_confere").fetchall()}
+    # Falta de cotação recente de uma classe: o valor de mercado sai por aproximação, e a frase diz qual.
+    classes: dict[int, tuple] = {}
+    units: dict[int, tuple] = {}
+    if {"on_total", "pn_total", "acoes_total", "acoes_tesouraria"} <= _columns(con, "empresa"):
+        classes = {r[0]: r[1:] for r in con.execute(
+            "SELECT cd_cvm, on_total, pn_total, acoes_total, acoes_tesouraria FROM empresa").fetchall()}
+    if "unit" in tables:
+        units = {cd: (a, b) for cd, a, b in con.execute("SELECT cd_cvm, n_on, n_pn FROM unit").fetchall()}
+
+    def aproximacao(cd: int, q: list) -> str:
+        from . import mercado
+
+        if cd not in classes or not last_px:
+            return ""
+        on, pn, total, tes = classes[cd]
+        recipe = mercado.cap_recipe(on, pn, total, tes, {t: (mercado.classe(t), mercado.peso(f, nf, g), mercado.recente(d, last_px))
+                                                         for t, d, nf, f, g in q}, units.get(cd))
+        if not recipe or not recipe[1]:
+            return ""
+        dates = {t: d for t, d, *_ in q}
+        used = [t for t, _ in recipe[0]]
+        old = [f"{t} não tem preço desde {_dia(dates[t])}" for t in used if not mercado.recente(dates[t], last_px)]
+        if old:
+            return " " + _list(old) + ": o valor de mercado usa essa cotação antiga e é uma aproximação."
+        if any(mercado.classe(t) == "UNT" for t in used):
+            return (f" Falta preço recente de uma das classes de ação: o valor de mercado avalia todas pela unit ({used[0]}), "
+                    "dividida pela sua composição, e é uma aproximação.")
+        return (f" Falta preço recente de uma das classes de ação: o valor de mercado aplica a cotação de {used[0]} a todas "
+                "as ações e é uma aproximação.")
+
     for cd in listed:
         q = quotes.get(cd)
         if not q:
-            rows.append((cd, "cotacao", "nota", "Sem cotação recente nas carteiras de fundos (CVM): o valor de mercado só aparece "
-                                                "com as cotações do dia ligadas ou com cotação digitada."))
+            rows.append((cd, "cotacao", "nota", ("Sem negócio na B3 nos últimos cem dias e sem preço nas carteiras de fundos (CVM)"
+                                                 if last_b3 else "Sem cotação recente nas carteiras de fundos (CVM)")
+                         + ": o valor de mercado só aparece com as cotações do dia ligadas ou com cotação digitada."))
             continue
-        tk, dt, nf = q[0]
-        if any(t in old_basis for t, _, _ in q):
+        tk, dt, nf, fonte, _ = q[0]
+        if any(t in old_basis for t, *_ in q):
             rows.append((cd, "cotacao", "nota", f"A cotação de {_dia(dt)} é anterior ao grupamento ou desdobramento: o valor de "
                                                 "mercado usa a quantidade de ações de antes do evento, na mesma base da cotação."))
+        elif fonte == "b3":
+            nivel, texto = b3_verdict(tk, dt, nf, last_b3, confere.get(tk), *b3_extra.get(tk, (None, None)))
+            extra = aproximacao(cd, q)
+            rows.append((cd, "cotacao", "nota" if extra and nivel == "ok" else nivel, texto + extra))
+        elif last_b3:
+            rows.append((cd, "cotacao", "nota", f"Sem negócio na B3 nos últimos cem dias: a cotação de {_dia(dt)} é o preço que {nf} "
+                                                f"fundos informaram à CVM ({tk}), o do último negócio que houve."))
         elif dt < last_px:
             rows.append((cd, "cotacao", "nota", f"Cotação de {_dia(dt)}, anterior ao último fechamento disponível ({_dia(last_px)}): "
                                                 "ação pouco negociada. Ligue as cotações do dia para o preço atual."))
         else:
-            rows.append((cd, "cotacao", "ok", f"Cotação de fechamento de {_dia(dt)}, informada por {nf} fundos à CVM ({tk})."))
+            extra = aproximacao(cd, q)
+            rows.append((cd, "cotacao", "nota" if extra else "ok",
+                         f"Cotação de fechamento de {_dia(dt)}, informada por {nf} fundos à CVM ({tk})." + extra))
 
     rows = [r for r in rows if r[0] in universe]
     con.execute("CREATE OR REPLACE TABLE auditoria (cd_cvm INTEGER, item VARCHAR, nivel VARCHAR, texto VARCHAR)")

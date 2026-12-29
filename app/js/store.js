@@ -79,8 +79,13 @@ export function companies() {
       const raiz = e.kc.slice(0, 8);
       if (!byRaiz.has(raiz) || e.sit === 'A') byRaiz.set(raiz, e);
     }
-    for (const e of list) for (const c of e.cot || []) if (!lastCvm || c[3] > lastCvm) lastCvm = c[3];
-    for (const e of list) e.v = valuation(e);
+    for (const e of list) for (const c of e.cot || []) { if (!lastBase || c[3] > lastBase) lastBase = c[3]; if (c[6] === 'b3') hasB3 = true; }
+    for (const e of list) {
+      e.b3s = e.b3 ? new Map(e.b3.map((r) => [r[0], b3Stats(r)])) : null;
+      e.giro = e.b3s ? sum([...e.b3s].filter(([tk]) => classOf(tk) !== 'BDR').map(([, x]) => x.giro)) : null;
+      e.v = valuation(e);
+      e.cap90 = cap90(e);
+    }
     const setores = [...new Set(list.map((e) => e.setor).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'pt-BR'));
     return { list, byCd, byTicker, byCnpj, byRaiz, setores };
   }));
@@ -96,18 +101,46 @@ export const overrides = new Map();
  */
 export const live = { rows: new Map(), last: null, delay: null, calc: null, at: null };
 
-let lastCvm = null; // data do fechamento mais recente entre as cotações da CVM
+let lastBase = null; // data do fechamento mais recente da base (último pregão da B3 ou último fim de mês da CVM)
+/** A base desta página traz fechamentos oficiais da B3? (falso: só os de fim de mês das carteiras de fundos) */
+export let hasB3 = false;
 const LIVE_FRESH_MS = 7 * 864e5; // negócio a até uma semana do último pregão lido conta como cotação recente
+const FRESH_DAYS = 7; // fechamento a até uma semana do mais recente da base conta como atual (pipeline/mercado.py, recente)
 
-/** Cotação sem a digitada: a do dia, se ligada, ou a de fim de mês da CVM. */
+const sum = (xs) => { let t = null; for (const x of xs) if (ok(x)) t = (t || 0) + x; return t; };
+const daysBetween = (a, b) => Math.round((Date.parse(b) - Date.parse(a)) / 864e5);
+
+/**
+ * Estatísticas do pregão de um código, do arquivo de cotações históricas da B3 (ver pipeline/b3.py, resumo):
+ * média de 90 dias ponderada pelo volume, giro financeiro médio diário, faixa de 52 semanas e fechamento anterior.
+ * Preços em R$ por ação, sem ajuste por proventos; giro em R$ por dia.
+ */
+function b3Stats(r) {
+  return {
+    media90: r[1], dias90: r[2], giro21: r[3], giro63: r[4], giro: r[4] ?? r[3], dias63: r[5], pregoes63: r[6],
+    max52: r[7], min52: r[8], desde: r[9], quebra: r[10], prev: r[11], dtPrev: r[12], bdi: r[13],
+  };
+}
+
+/** O fechamento é o de base (B3 ou fim de mês da CVM), e não o do dia nem o digitado? */
+export const isClose = (q) => !!q && (q.src === 'b3' || q.src === 'cvm');
+
+/** Fechamento da base, sem a cotação do dia nem a digitada: o oficial da B3 ou, na falta dele, o de fim de mês da CVM. */
+export function closeQuote(e, ticker) {
+  const q = e.cot && e.cot.find((c) => c[0] === ticker);
+  if (!q) return null;
+  const src = q[6] === 'b3' ? 'b3' : 'cvm';
+  return { px: q[2], dt: q[3], manual: false, fundos: q[4], src, giro: src === 'b3' ? e.b3s?.get(ticker)?.giro ?? null : null };
+}
+
+/** Cotação sem a digitada: a do dia, se ligada, ou o fechamento da base. */
 export function baseQuote(e, ticker) {
   const l = live.rows.get(ticker);
   if (l) return { px: l.px, dt: l.d, t: l.t, prev: l.prev, volavg: l.volavg, manual: false, src: 'live' };
-  const q = e.cot && e.cot.find((c) => c[0] === ticker);
-  return q ? { px: q[2], dt: q[3], manual: false, fundos: q[4], src: 'cvm' } : null;
+  return closeQuote(e, ticker);
 }
 
-/** Cotação em uso para um código: { px, dt, manual, src: 'manual' | 'live' | 'cvm', ... } ou null. */
+/** Cotação em uso para um código: { px, dt, manual, src: 'manual' | 'live' | 'b3' | 'cvm', ... } ou null. */
 export function quote(e, ticker) {
   if (overrides.has(ticker)) return { px: overrides.get(ticker), dt: null, manual: true, src: 'manual' };
   return baseQuote(e, ticker);
@@ -121,22 +154,38 @@ export function dayChange(ticker) {
 
 /**
  * Quando a quantidade de ações já reflete um grupamento ou desdobramento (`q_k` = ações de antes ÷ ações de agora),
- * a cotação precisa ser da mesma base. A de fim de mês da CVM vem marcada pelo pipeline (cot[5] = 1: anterior ao
- * evento); a do dia e a digitada são comparadas com ela. Devolve o que multiplica as ações de hoje para a cotação
+ * a cotação precisa ser da mesma base. O fechamento da base vem marcado pelo pipeline (cot[5] = 1: anterior ao
+ * evento); a do dia e a digitada são comparadas com ele. Devolve o que multiplica as ações de hoje para a cotação
  * em uso: `q_k` se ela é da base antiga, 1 se já é da nova.
  */
 function basis(e, ticker, q) {
   if (!ok(e.q_k) || e.q_k === 1 || !e.cot) return 1;
   const c = e.cot.find((x) => x[0] === ticker);
   if (!c || !c[5]) return 1;
-  return q.src === 'cvm' ? e.q_k : basisFactor(q.px, c[2], e.q_k);
+  return isClose(q) ? e.q_k : basisFactor(q.px, c[2], e.q_k);
+}
+
+/**
+ * Valor de mercado pela cotação média de 90 dias (R$ mil): a mesma receita do valor de mercado do pipeline, com a
+ * média ponderada da B3 no lugar do fechamento. É a referência da alínea a do inciso II do art. 256 da Lei das S.A.
+ * Só existe quando todas as classes da receita têm fechamento e média da B3.
+ */
+function cap90(e) {
+  if (!e.capr || !e.b3s) return null;
+  let total = 0;
+  for (const [tk, mult] of e.capr) {
+    const c = e.cot && e.cot.find((x) => x[0] === tk), st = e.b3s.get(tk);
+    if (!c || c[6] !== 'b3' || !st || !(st.media90 > 0)) return null;
+    total += st.media90 * mult * (c[5] && ok(e.q_k) ? e.q_k : 1);
+  }
+  return total / 1e3;
 }
 
 /**
  * Valor de mercado, valor da firma e múltiplos (valores em R$ mil).
  * Valor de mercado = Σ cotação × ações da classe, sem as ações em tesouraria; a receita (que código avalia que
- * quantidade) é montada aqui com as cotações disponíveis no momento — digitada, do dia ou de fim de mês — pela
- * mesma regra do pipeline (valor.js, capRecipe). Cotação anterior a um grupamento ou desdobramento multiplica a
+ * quantidade) é montada aqui com as cotações disponíveis no momento — digitada, do dia ou o fechamento da base
+ * (B3 ou, na falta, fim de mês da CVM) — pela mesma regra do pipeline (valor.js, capRecipe). Cotação anterior a um grupamento ou desdobramento multiplica a
  * quantidade anterior, nunca a nova (`pre` lista os códigos nessa situação). Valor da firma = valor de mercado +
  * dívida líquida + participação de não controladores; não se aplica a bancos e seguradoras. P/L usa o lucro dos
  * controladores e fica em branco quando a companhia não o informa e tem não controladores relevantes.
@@ -149,8 +198,11 @@ export function valuation(e) {
     if (kind === 'BDR') continue;
     const q = quote(e, tk);
     if (!q || !ok(q.px) || q.px <= 0) continue;
-    const fresh = q.src === 'manual' || (q.src === 'live' ? live.last != null && q.t >= live.last - LIVE_FRESH_MS : q.dt === lastCvm);
-    const weight = q.src === 'manual' ? 3e15 : q.src === 'live' ? 1e12 + (q.volavg || 0) * q.px : (q.fundos || 0);
+    const fresh = q.src === 'manual' || (q.src === 'live' ? live.last != null && q.t >= live.last - LIVE_FRESH_MS
+      : lastBase != null && daysBetween(q.dt, lastBase) <= FRESH_DAYS);
+    // Desempate entre códigos da mesma classe: digitada, depois a do dia, depois o fechamento da B3 (pelo giro), depois o da CVM.
+    const weight = q.src === 'manual' ? 3e15 : q.src === 'live' ? 1e12 + (q.volavg || 0) * q.px
+      : q.src === 'b3' ? 1e6 + (q.giro || 0) : (q.fundos || 0);
     quotes.set(tk, { kind, weight, fresh });
     used.set(tk, q);
   }
@@ -158,7 +210,7 @@ export function valuation(e) {
   // A receita do pipeline conhece a composição das units; vale quando a montada aqui é só aproximação.
   if (e.capr && (!r || r.approx) && e.capr.every(([tk]) => used.has(tk))) r = { recipe: e.capr, approx: !!e.capx };
   if (!r) return null;
-  let cap = 0, dt = null, t = null, manual = false, nLive = 0;
+  let cap = 0, dt = null, t = null, manual = false, nLive = 0, nB3 = 0;
   const recipe = [], pre = [];
   for (const [tk, mult] of r.recipe) {
     const q = used.get(tk);
@@ -167,6 +219,7 @@ export function valuation(e) {
     else {
       if (!dt || q.dt < dt) dt = q.dt;
       if (q.src === 'live') { nLive++; if (t == null || q.t < t) t = q.t; }
+      if (q.src === 'b3') nB3++;
     }
     const k = basis(e, tk, q);
     if (k !== 1) pre.push(tk);
@@ -174,7 +227,8 @@ export function valuation(e) {
     cap += q.px * mult * k;
   }
   cap /= 1e3;
-  const src = manual ? 'manual' : nLive === recipe.length ? 'live' : nLive ? 'misto' : 'cvm';
+  // 'misto' = parte do dia, parte de fechamento; 'fech' = fechamentos da B3 e da CVM misturados
+  const src = manual ? 'manual' : nLive === recipe.length ? 'live' : nLive ? 'misto' : nB3 === recipe.length ? 'b3' : nB3 ? 'fech' : 'cvm';
   const ev = e.tpl === 'g' && ok(e.dl) ? cap + e.dl + (e.mino || 0) : null;
   const over = (a, b) => (a != null && ok(b) && b > 0 ? a / b : null);
   return {

@@ -31,8 +31,14 @@ Tudo exporta para Excel.
 
 Os números das companhias listadas passam por conferências automáticas antes de aparecer: escala e
 período de cada entrega, quantidade de ações entre duas fontes oficiais, lucro por ação contra o lucro
-do período, demonstrações em dia. O que a conferência corrige ou não consegue fechar fica marcado na
-ficha da companhia e reunido em "Fontes e método".
+do período, demonstrações em dia, e a cotação da B3 contra o preço que os fundos informam à CVM. O que
+a conferência corrige ou não consegue fechar fica marcado na ficha da companhia e reunido em "Fontes
+e método".
+
+A cotação de cada ação é o fechamento oficial do último pregão da B3 (arquivo de cotações históricas
+do mercado à vista), com média de 90 dias ponderada pelo volume, giro médio diário e faixa de 52
+semanas. Papel sem negócio em cem dias, ou base gerada sem o arquivo da B3, usa o fechamento de fim de
+mês implícito nas carteiras de fundos da CVM, e a tela diz qual foi usado.
 
 ## Como rodar
 
@@ -50,6 +56,7 @@ Ou etapa por etapa, e só para o que interessa:
 
 ```sh
 python -m pipeline fetch --only cvm cade      # baixa o que mudou
+python -m pipeline fetch --only b3            # cotações do pregão: um arquivo por ano, refeito a cada 12 horas
 python -m pipeline load  --only cade          # converte para Parquet
 python -m pipeline build --only deals privadas entidades
 python -m pipeline export --only deals privadas
@@ -84,6 +91,7 @@ abertos do CADE quando ela muda; `RVZ_RFB_CONNECTIONS` limita as conexões à Re
 | Fonte | O que entra |
 | --- | --- |
 | CVM, Dados Abertos | Cadastro, DFP e ITR, formulário de referência, documentos eventuais, FIPs, ofertas, carteiras mensais de fundos |
+| B3, cotações históricas | Fechamento, máxima, mínima, quantidade e volume de cada pregão do mercado à vista (arquivo anual `COTAHIST`) |
 | CADE | Atos de concentração desde 2015: dados abertos e editais e despachos publicados no SEI |
 | Receita Federal | Cadastro do CNPJ (empresas, estabelecimentos, sócios) e relação de empresas no lucro real |
 | BNDES, Dados Abertos | Financiamentos diretos e indiretos não automáticos; carteira da BNDESPar |
@@ -95,23 +103,33 @@ O pipeline baixa uma coisa de cada vez de cada fonte, com intervalo entre pedido
 máximo três conexões à Receita, e para quando a fonte recusa. Não usa rota que exija captcha nem se
 faz passar por navegador.
 
+A B3 é fonte opcional: se o arquivo dela não puder ser baixado, o resto do pipeline segue e a cotação
+de base volta a ser a de fim de mês da CVM. O arquivo é lido registro a registro pelo leiaute de
+posições fixas que a B3 publica, e a carga recusa arquivo truncado (o rodapé declara o total de
+registros). Os arquivos da B3 não entram no repositório.
+
 Em rede restrita, o pipeline precisa alcançar só estes endereços: `dados.cvm.gov.br`,
 `arquivos.receitafederal.gov.br`, `sei.cade.gov.br`, `cdn.cade.gov.br`, `dadosabertos.bndes.gov.br`,
-`apisidra.ibge.gov.br`, `api.bcb.gov.br` e `brasilapi.com.br`.
+`apisidra.ibge.gov.br`, `api.bcb.gov.br`, `brasilapi.com.br` e `bvmf.bmfbovespa.com.br` (cotações da
+B3).
 
 ## O que não tem, e por quê
 
 - **Valor e múltiplo de transações privadas.** Nem a CVM nem o CADE divulgam preço de operações em
   dados estruturados. Quando uma companhia aberta divulga, está no fato relevante, a um clique.
-- **Cotação em tempo real.** A cotação de base é o fechamento de fim de mês implícito nas carteiras que
-  os fundos entregam à CVM. Com o terminal aberto no claude.ai, as cotações do dia podem vir de uma
-  planilha do Google Sheets de quem usa (função GOOGLEFINANCE), com atraso de cerca de 15 minutos, e
-  as células amarelas aceitam cotação digitada. Tempo real de fato, livro de ofertas e histórico
-  diário pedem uma fonte licenciada.
+- **Cotação em tempo real.** A cotação de base é o fechamento oficial do último pregão da B3 que a base
+  alcança (ou o de fim de mês da CVM, sem o arquivo da B3). Com o terminal aberto no claude.ai, as
+  cotações do dia podem vir de uma planilha do Google Sheets de quem usa (função GOOGLEFINANCE), com
+  atraso de cerca de 15 minutos, e as células amarelas aceitam cotação digitada. Tempo real de fato,
+  livro de ofertas e negócio a negócio pedem uma fonte licenciada.
+- **Preço ajustado por proventos.** Média de 90 dias, faixa de 52 semanas e gráficos usam o preço
+  negociado em cada dia. Um salto de mais de 60% entre dois fechamentos é tratado como grupamento,
+  desdobramento ou movimento extremo: média e faixa contam só dali em diante, com aviso.
 - **Parecer jurídico.** Os gatilhos da aba Impacto (assembleia e direito de retirada do art. 256 da Lei
   das S.A., notificação ao CADE) são triagem pelos números informados. A lei compara o preço com o
   patrimônio do alvo a preços de mercado e, no CADE, com o faturamento bruto do grupo econômico: o
-  laudo e o advogado decidem.
+  laudo e o advogado decidem. Em alvo listado, a cotação média de 90 dias entra na comparação contada
+  até o último pregão da base, não até a data do contrato.
 - **Carteira de investidas dos FIPs.** Não é pública em dados estruturados. O vínculo aparece quando o
   fundo consta como sócio na Receita ou como acionista no formulário de referência.
 - **Demonstrações de empresas fechadas.** O que há delas é cadastro, regime de tributação e

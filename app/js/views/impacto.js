@@ -40,14 +40,21 @@ export async function mount(el, ctx) {
   /* ---------------------------------------------------------------- cenário */
 
   const cdi = () => st.cdi ?? (cdiUlt ? cdiUlt[1] / 100 : null);
-  const target = () => st.alvo;
+  // Alvo listado: junta o valor do capital pela cotação média de 90 dias da B3 (dado da base, fora do cenário salvo).
+  const listed = () => (st.alvo.cd != null ? idx.byCd.get(st.alvo.cd) : null);
+  const target = () => { const e = listed(); return e && F.ok(e.cap90) ? { ...st.alvo, cap90: e.cap90 } : st.alvo; };
   const ev = () => (st.by === 'mult' ? (F.ok(st.mult) && F.ok(st.alvo.ebitda) && st.alvo.ebitda > 0 ? st.mult * st.alvo.ebitda : null) : st.ev);
   const terms = () => {
     const c = cdi();
     return { ev: ev(), stake: st.stake, fCash: st.fCash, fShares: st.fShares, debtCost: c != null ? c + (st.spread || 0) : null, cashYield: c != null ? c * (st.cashPct ?? 1) : null,
       tax: st.tax ?? 0.34, syn: st.syn || 0, ceiling: st.ceiling ?? 3, cadeMaior: st.cadeMaior ?? I.CADE_MAIOR, cadeMenor: st.cadeMenor ?? I.CADE_MENOR };
   };
-  const adtv = (e) => { const tk = S.mainTicker(e), l = tk ? S.live.rows.get(tk) : null; return l && l.volavg > 0 && l.px > 0 ? (l.volavg * l.px) / 1e3 : null; };
+  // Giro médio diário em R$ mil: o oficial da B3 (63 pregões, todas as classes); sem ele, o da planilha de cotações do dia.
+  const adtv = (e) => {
+    if (e.giro > 0) return { v: e.giro / 1e3, src: 'B3, 63 pregões' };
+    const tk = S.mainTicker(e), l = tk ? S.live.rows.get(tk) : null;
+    return l && l.volavg > 0 && l.px > 0 ? { v: (l.volavg * l.px) / 1e3, src: 'Google Finance' } : null;
+  };
 
   let all = [];
   function compute() {
@@ -112,7 +119,11 @@ export async function mount(el, ctx) {
     paints.length = 0;
     const a = st.alvo, money = (v) => (F.ok(v) ? F.money(v) : F.DASH);
     const nome = h('input', { class: 'cellin', style: { textAlign: 'left' }, value: a.nome || '', placeholder: 'Nome do alvo (a empresa do mandato)', 'aria-label': 'Nome do alvo' });
-    nome.addEventListener('change', () => { a.nome = nome.value.trim().slice(0, 120); changed(); });
+    nome.addEventListener('change', () => {
+      a.nome = nome.value.trim().slice(0, 120);
+      if (a.cd != null && idx.byCd.get(a.cd)?.nome !== a.nome) a.cd = null;   // outro nome, outra empresa: deixa de ser a listada
+      changed();
+    });
     const setor = h('select', { class: 'cellin', style: { textAlign: 'left', padding: '0 2px' }, 'aria-label': 'Setor do alvo na bolsa',
       onchange: () => { a.setor = setor.value || null; setSectors(a.setor ? [a.setor] : []); ui.refSetor = null; changed(); } },
       h('option', { value: '' }, 'Setor na bolsa'), idx.setores.map((s) => h('option', { value: s }, s)));
@@ -144,6 +155,12 @@ export async function mount(el, ctx) {
           row('Dívida líquida', cell('Dívida líquida do alvo', 'money', () => a.dl, (v) => { a.dl = v; }, { title: 'Dívida menos caixa; negativa quando o caixa é maior' }),
             calc(() => (F.ok(a.dl) && a.ebitda > 0 ? F.lev(a.dl / a.ebitda) : ''), 'num muted')),
           row('Patrimônio líquido', cell('Patrimônio líquido do alvo', 'money', () => a.pl, (v) => { a.pl = v; })),
+          (() => {  // só aparece para alvo listado com fechamentos da B3
+            const tr = row('Mercado, média de 90 dias', null, calc(() => (F.ok(listed()?.cap90) ? F.money(listed().cap90) : '')),
+              { title: 'Valor de mercado do alvo listado pela cotação média de 90 dias na B3, ponderada pelo volume: a referência da alínea a do inciso II do art. 256 da Lei 6.404.' });
+            paints.push(() => { tr.hidden = !F.ok(listed()?.cap90); });
+            return tr;
+          })(),
         ]),
         h('div', { style: { padding: '8px 12px', display: 'flex', gap: '6px' } }, pick, fromMandate)],
       foot: 'Células amarelas: números do alvo nos últimos doze meses. Dívida líquida negativa quando o caixa supera a dívida.' });
@@ -253,11 +270,13 @@ export async function mount(el, ctx) {
     }
     if (t.id === 'recesso') {
       if (t.on == null) return 'Informe patrimônio líquido ou lucro do alvo para comparar com o preço.';
-      const ref = t.por === 'pl' ? 'o patrimônio líquido contábil' : t.por === 'lucro' ? '15 vezes o lucro líquido' : null;
-      const falta = t.parcial ? ' Só uma das duas referências foi informada.' : '';
+      const ref = t.por === 'cotacao' ? 'o valor de mercado pela cotação média de 90 dias na B3' : t.por === 'pl' ? 'o patrimônio líquido contábil' : t.por === 'lucro' ? '15 vezes o lucro líquido' : null;
+      const falta = (t.parcial ? ' Só uma das duas referências contábeis foi informada.' : '')
+        + (t.cotacao ? ' A cotação média de 90 dias na B3 entrou na comparação, contada até o último pregão da base; a lei conta até a data do contrato.'
+          : listed() ? ' A cotação média de 90 dias do alvo não entrou: a base não tem os fechamentos diários da B3 para ele.' : '');
       if (!ref) return 'O alvo não tem patrimônio líquido nem lucro positivos: qualquer preço passa de uma vez e meia as referências contábeis (Lei 6.404, art. 256, II). O patrimônio a preços de mercado, que depende de laudo, decide.' + falta;
       return t.on ? `O preço por 100% do capital é ${F.mult(t.ratio)} a maior referência calculável do alvo (${ref}), acima de uma vez e meia. Pelo art. 256, II, da Lei 6.404 a compra depende de assembleia da compradora; `
-        + 'pelo § 2º, o acionista que discordar pode se retirar mediante reembolso, salvo se as ações tiverem liquidez e dispersão no mercado (art. 137, II). A lei compara com o patrimônio a preços de mercado e, em alvo listado, com a cotação média de 90 dias: o laudo decide.' + falta
+        + 'pelo § 2º, o acionista que discordar pode se retirar mediante reembolso, salvo se as ações tiverem liquidez e dispersão no mercado (art. 137, II). A lei compara também com o patrimônio a preços de mercado, que depende de laudo.' + falta
         : `O preço por 100% do capital é ${F.mult(t.ratio)} a maior referência calculável do alvo (${ref}), dentro de uma vez e meia (Lei 6.404, art. 256, II). A lei limita o valor pelo lucro a 15 vezes, sem fixar 15: um laudo com múltiplo menor pode mudar a conclusão.` + falta;
     }
     if (t.on == null) return 'Informe a receita do alvo.';
@@ -312,9 +331,10 @@ export async function mount(el, ctx) {
       if (d.cash > 0) pay.push(['Em caixa', `${F.brlMil(d.cash)}${F.ok(b.cx) ? (x.cashShort > 0 ? `: faltam ${F.brlMil(x.cashShort)} no caixa de hoje` : ': cabe no caixa de hoje') : ''}`]);
       if (d.debt > 0) pay.push(['Em dívida nova', `${F.brlMil(d.debt)}${t.debtCost != null ? ` a ${F.pct(t.debtCost, 2)} ao ano` : ''}`]);
       if (d.shares > 0) {
-        const days = I.daysToPlace(d.shares, adtv(e));
+        const giro = adtv(e), days = I.daysToPlace(d.shares, giro?.v);
         pay.push(['Em ações', x.dil != null ? `${F.brlMil(d.shares)}: ${F.pct(x.dil, x.dil < 0.01 ? 2 : 1)} a mais de ações; os vendedores ficam com ${F.pct(d.shares / (b.cap + d.shares), 1)} da compradora`
-          + (days != null ? `. Equivale a ${F.num(days, 0)} pregões a 20% do giro médio` : '') : `${F.brlMil(d.shares)}: sem valor de mercado para calcular as ações novas`]);
+          + (days != null ? `. Equivale a ${F.num(days, days < 10 ? 1 : 0)} pregões a 20% do giro médio de ${F.brlMil(giro.v)} por dia (${giro.src})` : '')
+          : `${F.brlMil(d.shares)}: sem valor de mercado para calcular as ações novas`]);
       }
       const gw = I.goodwill(a, t);
       const limits = [];
@@ -341,7 +361,7 @@ export async function mount(el, ctx) {
       h('a', { class: 'btn', href: `#empresa-${e.cd}` }, 'Abrir a ficha'),
       addBuyerButton(ctx, { tipo: 'cvm', ref: e.cd, nome: e.nome, sub: e.setor || '', motivo: x && d ? [x.levPf != null ? `DL/EBITDA de ${F.lev(x.levPf)} depois da compra` : null,
         x.eps != null ? `lucro por ação ${F.delta(x.eps)}` : null, x.multMax != null ? `paga até ${F.mult(x.multMax)} o EBITDA sem diluir` : null].filter(Boolean).join('; ') : '' })));
-    parts.push(h('p', { class: 'small faint', style: { marginTop: '12px' } }, `${L.stamp(meta.cobertura)}. Resultados dos últimos doze meses. Fonte: CVM.`));
+    parts.push(h('p', { class: 'small faint', style: { marginTop: '12px' } }, `${L.stamp(meta.cobertura)}. Resultados dos últimos doze meses, das demonstrações entregues à CVM.`));
     dr = drawer(body, { title: e.nome, sub: [S.mainTicker(e), a.nome ? `compra de ${a.nome}` : null].filter(Boolean).join(', '), body: h('div', { class: 'pad' }, parts),
       onClose: () => { if (!swapping) { ui.open = null; dr = null; } } });
     if (keep) dr.querySelector('.db').scrollTop = keep;

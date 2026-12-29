@@ -21,7 +21,7 @@ from .util import log
 
 # Cada fonte é um módulo com download()/load(); as opcionais só rodam se existirem
 # e podem ser escolhidas com --only.
-SOURCES = ("cvm", "cvm_fundos", "cvm_cda", "cade", "bndes", "macro", "rfb")
+SOURCES = ("cvm", "cvm_fundos", "cvm_cda", "cade", "bndes", "macro", "b3", "rfb")
 
 
 def connect() -> duckdb.DuckDBPyConnection:

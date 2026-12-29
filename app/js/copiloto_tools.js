@@ -48,10 +48,19 @@ function findCompany(idx, text) {
 }
 
 const ORIGEM = { live: 'último negócio do dia, com atraso de 15 minutos (Google Finance, pela planilha de quem usa)', cvm: 'fechamento de fim de mês (CVM, carteiras de fundos)',
-  manual: 'digitada por quem usa o terminal', misto: 'parte do dia, parte de fim de mês' };
-/** Cotação em uso de cada código da companhia, com variação do dia quando as cotações do dia estão ligadas. */
+  b3: 'fechamento oficial do pregão (B3, cotações históricas)', fech: 'fechamento da B3 e, na classe sem negócio recente, preço de fim de mês das carteiras de fundos (CVM)',
+  manual: 'digitada por quem usa o terminal', misto: 'parte do dia, parte de fechamento' };
+/**
+ * Cotação em uso de cada código da companhia, com variação do dia quando as cotações do dia estão ligadas e, quando a
+ * base traz o arquivo da B3, a média de 90 dias, o giro médio diário (R$ milhões) e a faixa de 52 semanas.
+ */
 const cotacaoDe = (e) => {
-  const out = e.tks.map((tk) => { const q = S.quote(e, tk), d = S.dayChange(tk); return q ? compact({ codigo: tk, preco: q.px, data: q.dt, variacao_no_dia_pct: pc(d) }) : null; }).filter(Boolean);
+  const out = e.tks.map((tk) => {
+    const q = S.quote(e, tk), d = S.dayChange(tk), st = e.b3s?.get(tk);
+    return q ? compact({ codigo: tk, preco: q.px, data: q.dt, origem: ORIGEM[q.src], variacao_no_dia_pct: pc(d),
+      media_90_dias: st?.media90, giro_medio_diario: st && F.ok(st.giro) ? r1(st.giro / 1e6) : null, maxima_52_semanas: st?.max52, minima_52_semanas: st?.min52,
+      pregoes_com_negocio_em_63: st?.dias63 }) : null;
+  }).filter(Boolean);
   return out.length ? out : null;
 };
 
@@ -334,7 +343,8 @@ export async function buildTools(ctx, trace) {
       if (a.alvo_listado && !listado) throw new Error(`Não há companhia aberta que combine com "${str(a.alvo_listado)}". Tente o ticker ou outro trecho do nome.`);
       const geral = listado?.tpl === 'g';
       const alvo = { rec: mil(a.receita) ?? listado?.rec ?? null, ebitda: mil(a.ebitda) ?? (geral ? listado.ebitda : null), ll: mil(a.lucro_liquido) ?? listado?.llc ?? null,
-        dl: mil(a.divida_liquida) ?? (geral ? listado.dl : null), pl: mil(a.patrimonio_liquido) ?? listado?.plc ?? null };
+        dl: mil(a.divida_liquida) ?? (geral ? listado.dl : null), pl: mil(a.patrimonio_liquido) ?? listado?.plc ?? null,
+        cap90: F.ok(listado?.cap90) ? listado.cap90 : null };   // alvo listado: valor pela cotação média de 90 dias (art. 256, II, a)
       const mult = num(a.ev_ebitda);
       const ev = mil(a.valor_da_firma) ?? (mult != null && alvo.ebitda > 0 ? mult * alvo.ebitda : null) ?? (mult == null ? listado?.v?.ev ?? null : null);
       if (!(ev > 0)) throw new Error('Falta o preço: informe ev_ebitda (com o EBITDA do alvo) ou valor_da_firma, em R$ milhões.');
@@ -364,11 +374,14 @@ export async function buildTools(ctx, trace) {
           cabe_em_caixa_e_divida_ate: mi(x.maxDebtPrice), variacao_do_lucro_por_acao_pct: x.eps != null ? Math.round(x.eps * 1e4) / 100 : null,
           lucro_por_acao: x.eps == null && F.ok(b.ll) && b.ll <= 0 ? 'não se aplica: a compradora teve prejuízo em doze meses' : null,
           ev_ebitda_maximo_sem_diluir: r1(x.multMax), preco_maximo_sem_diluir: mi(x.pMax), arbitragem_de_multiplo: mi(x.arb),
+          giro_medio_diario_na_b3: F.ok(e.giro) ? r1(e.giro / 1e6) : null,
+          pregoes_para_colocar_as_acoes_a_20pct_do_giro: d.shares > 0 && e.giro > 0 ? r1(I.daysToPlace(d.shares, e.giro / 1e3)) : null,
           gatilhos: g.filter((t) => t.on).map((t) => NOMES[t.id]), sem_dado_para_avaliar: g.filter((t) => t.on == null).map((t) => CURTO[t.id]) });
       });
       trace(`simulação de aquisição${setor ? `, ${setor}` : ''}`);
       return compact({ unidade: 'R$ milhões',
-        alvo: compact({ nome: listado?.nome, receita: mi(alvo.rec), ebitda: mi(alvo.ebitda), lucro_liquido: mi(alvo.ll), divida_liquida: mi(alvo.dl), patrimonio_liquido: mi(alvo.pl) }),
+        alvo: compact({ nome: listado?.nome, receita: mi(alvo.rec), ebitda: mi(alvo.ebitda), lucro_liquido: mi(alvo.ll), divida_liquida: mi(alvo.dl), patrimonio_liquido: mi(alvo.pl),
+          valor_de_mercado_pela_media_de_90_dias: mi(alvo.cap90) }),
         negocio: compact({ valor_da_firma: mi(d.ev), ev_ebitda: r1(d.mult), valor_do_capital_100: mi(d.eq100), fatia_pct: pc(d.stake), preco_pela_fatia: mi(d.price),
           em_caixa: mi(d.cash), em_acoes: mi(d.shares), em_divida_nova: mi(d.debt), consolida: d.consol }),
         premissas: compact({ cdi_pct: cdi ? cdi[1] : null, data_do_cdi: cdi ? cdi[0] : null, custo_da_divida_nova_pct: terms.debtCost != null ? Math.round(terms.debtCost * 1e4) / 100 : null,
