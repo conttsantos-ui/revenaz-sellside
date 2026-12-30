@@ -29,6 +29,7 @@ def _warehouse():
              dt_base=D(2025, 12, 31)),
         dict(row, cd_cvm=3, nome="FECHADA", tickers=None, lpa_motivo=None, lucro_c_fonte="total", fre_dt=None),
         dict(row, cd_cvm=4, nome="REGRAVADA", tickers=None, lpa_motivo=None, lucro_c_fonte="total"),
+        dict(row, cd_cvm=5, nome="INCOMPLETA", tickers=None, lpa_motivo=None, lucro_c_fonte="total"),
     ]
     cols = list(cos[0])
     con.executemany(f"INSERT INTO empresa ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})", [[c[k] for k in cols] for c in cos])
@@ -61,7 +62,8 @@ def _warehouse():
     # formulário de referência: a 2 soma 300% nos acionistas diretos; a 4 veio com seções gravadas mais de uma vez
     con.execute("CREATE TABLE empresa_acionista (cd_cvm INTEGER, id VARCHAR, id_pai VARCHAR, pct_total DOUBLE)")
     con.execute("""INSERT INTO empresa_acionista VALUES (1, 'a', NULL, 60), (1, 'b', NULL, 40), (1, 'c', 'a', 100),
-                   (2, 'a', NULL, 100), (2, 'b', NULL, 100), (2, 'c', NULL, 100), (4, 'a', NULL, 100)""")
+                   (2, 'a', NULL, 100), (2, 'b', NULL, 100), (2, 'c', NULL, 100), (4, 'a', NULL, 100),
+                   (5, 'a', NULL, 37.5), (5, 'b', 'a', 100)""")
     con.execute("""CREATE TABLE fre_gravacao (cd_cvm INTEGER, secao VARCHAR, gravacoes INTEGER, linhas INTEGER, usadas INTEGER,
                                                seguro BOOLEAN)""")
     con.execute("INSERT INTO fre_gravacao VALUES (4, 'acionistas', 3, 15, 5, true), (4, 'administradores', 3, 35, 11, true)")
@@ -103,6 +105,8 @@ def test_cada_conferencia_tem_o_seu_veredito():
     assert got[2, "prazo"][0] == "atencao"
     # acionistas diretos acima de 100% do capital: a lista tem linha a mais
     assert got[2, "formulario"][0] == "atencao" and "somam 300,0% do capital" in got[2, "formulario"][1]
+    # e abaixo de 100%: falta acionista na lista (um corte errado apareceria aqui)
+    assert got[5, "formulario"][0] == "atencao" and "somam 37,5% do capital, e deveriam somar 100%" in got[5, "formulario"][1]
     # seções gravadas mais de uma vez: fica a última gravação, e a conferência diz quantas linhas ficaram
     assert got[4, "formulario"][0] == "nota"
     assert "acionistas 3 vezes (5 de 15 linhas ficam); administradores 3 vezes (11 de 35 linhas ficam)" in got[4, "formulario"][1]

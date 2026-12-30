@@ -3,7 +3,7 @@
 Na base aberta da CVM, alguns documentos trazem a mesma seção gravada mais de uma vez. Acontece quando o formulário
 é reenviado sem mudar de número (no pedido de registro de uma companhia nova, por exemplo, que vai e volta durante a
 análise): a cada envio a seção inteira é gravada de novo e as linhas antigas continuam no arquivo. Lidas todas
-juntas, dão acionistas com 300% do capital, controladas em triplicata e conselheiros que já saíram.
+juntas, dão acionistas com 300% do capital, controladas repetidas e conselheiros que já saíram.
 
 Vale a última gravação de cada seção. Como ela é reconhecida:
 
@@ -17,7 +17,8 @@ Vale a última gravação de cada seção. Como ela é reconhecida:
   aparecer, o corte fica marcado como incerto: pode ter sobrado quem saiu entre uma gravação e a seguinte.
 
 A tabela ``fre_gravacao`` guarda, por companhia e seção, quantas gravações havia e quantas linhas ficaram; é dela
-que sai o aviso na conferência "Formulário de referência" (``pipeline/auditoria.py``).
+que sai o aviso na conferência "Formulário de referência" (``pipeline/auditoria.py``). A seção de auditores entra só
+para reconhecer o documento gravado mais de uma vez: o terminal não a lê, e o aviso fala das seções que ele lê.
 """
 from __future__ import annotations
 
@@ -33,6 +34,7 @@ NUMERADAS = {"acionistas": "ID_Acionista", "participacoes": "ID_Sociedade", "cap
 ROTULO = {"acionistas": "acionistas", "participacoes": "participações em sociedades", "capital": "capital social",
           "auditor": "auditores", "administradores": "administradores"}
 ORDEM = tuple(ROTULO)
+USADAS = ("acionistas", "participacoes", "capital", "administradores")     # as seções que o terminal lê
 
 
 def ultima_gravacao(arquivo: Path | str, coluna: str) -> str:
@@ -133,7 +135,11 @@ def descreve(secoes: list[tuple]) -> tuple[str, str]:
     """
     if not secoes:
         return "ok", "Cada seção do formulário de referência aparece gravada uma vez na base da CVM."
-    secoes = sorted(secoes, key=lambda s: ORDEM.index(s[0]))
+    outras = [ROTULO[s[0]] for s in sorted(secoes, key=lambda s: ORDEM.index(s[0])) if s[0] not in USADAS]
+    secoes = sorted((s for s in secoes if s[0] in USADAS), key=lambda s: ORDEM.index(s[0]))
+    if not secoes:
+        return "ok", ("As seções do formulário de referência que o terminal usa aparecem gravadas uma vez na base da "
+                      f"CVM; gravada mais de uma vez, só a de {' e '.join(outras)}.")
     partes = [f"{ROTULO[s]} {g} vezes ({u} de {n} linhas ficam)" for s, g, n, u, _ in secoes]
     texto = ("A base da CVM traz seções do formulário de referência gravadas mais de uma vez no mesmo documento: "
              + "; ".join(partes) + ". O terminal usa só a última gravação de cada seção.")

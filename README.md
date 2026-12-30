@@ -148,14 +148,19 @@ B3).
 - **Formulário de referência gravado mais de uma vez.** Quando o formulário é reenviado sem mudar de
   número (no pedido de registro de uma companhia nova, por exemplo), a base aberta guarda todas as
   gravações de cada seção no mesmo documento. Lidas juntas, davam acionistas diretos com 300% do
-  capital na Claro e 400% na J&F, controladas em triplicata e conselheiros que já saíram (16 dos 2.083
+  capital na Claro e 400% na J&F, controladas repetidas e conselheiros que já saíram (16 dos 2.083
   formulários de 2024 a 2026; dois em uso em dezembro de 2026). Vale a última gravação
   (`pipeline/fre.py`). Nas seções que a CVM numera linha a linha, um salto na numeração separa as
   gravações: dentro de uma, o maior salto medido é de 10; entre duas, o menor é de 555. A lista de
   administradores não tem numeração: é cortada pela ordem do arquivo, só nesses documentos, e fica
-  sinalizada quando o ponto de corte não é certo. A mesma sociedade ou a mesma pessoa listada duas
-  vezes com dados idênticos aparece uma vez. A conferência "Formulário de referência" de cada
-  companhia diz o que foi cortado e acusa acionistas diretos somando mais de 100,5% do capital.
+  sinalizada quando o ponto de corte não é certo. Conferido por fora nos dois formulários em uso: de
+  uma gravação para a seguinte, a eleição mais recente nunca recua (Claro: abril e depois agosto de
+  2026; J&F: fevereiro e depois outubro de 2026), e na J&F a data em que o diretor de relações com
+  investidores assumiu só é a do formulário cadastral nas duas últimas gravações. A mesma sociedade
+  ou a mesma pessoa listada duas vezes com dados idênticos aparece uma vez. A conferência
+  "Formulário de referência" de cada companhia diz o que foi cortado e acusa a lista de acionistas
+  diretos que não soma 100% do capital (meio ponto de tolerância, para mais ou para menos): linha a
+  mais ou linha cortada por engano aparecem aí.
 - **Fluxo de caixa nos dois métodos.** Quando a entrega traz o direto e o indireto, vale o indireto.
 - **Documentos do mesmo dia com o mesmo assunto.** Sai só o que é repetição: a linha repetida do mesmo
   protocolo e a versão anterior de um documento reapresentado. Dois documentos diferentes com o mesmo

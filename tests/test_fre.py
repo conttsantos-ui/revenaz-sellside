@@ -108,3 +108,8 @@ def test_descreve():
     nivel, texto = fre.descreve([("administradores", 3, 36, 15, False), ("acionistas", 3, 30, 10, True)])
     assert nivel == "atencao" and "ponto de corte não é certo" in texto
     assert texto.index("acionistas 3 vezes") < texto.index("administradores 3 vezes")
+    # a seção de auditores serve para reconhecer o documento, mas o terminal não a lê: fica fora do aviso
+    nivel, texto = fre.descreve([("auditor", 3, 6, 2, True), ("capital", 3, 10, 4, True)])
+    assert nivel == "nota" and "capital social 3 vezes (4 de 10 linhas ficam)" in texto and "auditores" not in texto
+    nivel, texto = fre.descreve([("auditor", 2, 2, 1, True)])
+    assert nivel == "ok" and texto.endswith("gravada mais de uma vez, só a de auditores.")

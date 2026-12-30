@@ -36,7 +36,7 @@ YEARS = 6                 # janela das conferências de balanço e resultado: o 
 TOL = "greatest(2, 0.0005 * abs(base))"   # R$ 2 mil ou 0,05% da base: arredondamento das contas
 JUMP = 200                # variação de um exercício para o outro que só erro de escala ou início de operação explica
 SHELL = 5_000             # ativo de até R$ 5 milhões: companhia ainda sem operação
-SOMA_ACIONISTAS = 100.5   # acionistas diretos somando mais que isso (% do capital): há linha a mais na lista
+SOMA_ACIONISTAS = (99.5, 100.5)   # os acionistas diretos somam 100% do capital; fora da faixa, sobra ou falta linha
 ITEMS = {"acoes": "Quantidade de ações", "lpa": "Lucro por ação", "lucro": "Lucro dos controladores",
          "ebitda": "EBITDA", "escala": "Escala e período das entregas", "copias": "Cópias da entrega",
          "formulario": "Formulário de referência", "balanco": "Balanço fecha",
@@ -479,9 +479,9 @@ def build(con: duckdb.DuckDBPyConnection) -> None:
         for (cd,) in con.execute("SELECT cd_cvm FROM empresa WHERE fre_dt IS NOT NULL").fetchall():
             nivel, texto = fre.descreve(gravadas.get(cd, []))
             soma = diretos.get(cd)
-            if soma is not None and soma > SOMA_ACIONISTAS:
+            if soma is not None and not SOMA_ACIONISTAS[0] <= soma <= SOMA_ACIONISTAS[1]:
                 nivel = "atencao"
-                texto += f" Os acionistas diretos listados somam {_num(soma, 1)}% do capital."
+                texto += f" Os acionistas diretos listados somam {_num(soma, 1)}% do capital, e deveriam somar 100%."
             rows.append((cd, "formulario", nivel, texto))
 
     # ------------------------------------------------------------------ balanço
