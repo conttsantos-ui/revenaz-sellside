@@ -9,6 +9,8 @@ o resultado, companhia por companhia, na tabela ``auditoria`` (``cd_cvm, item, n
 - ``lucro``     a entrega informa a parte do lucro que cabe aos controladores (base do P/L)?
 - ``ebitda``    há depreciação e amortização para somar ao resultado operacional?
 - ``escala``    entregas com a escala declarada errada, corrigidas (``pipeline/escala.py``), e saltos que sobraram
+- ``copias``    entregas que a base da CVM traz em mais de uma cópia, e as contas em que as cópias divergem
+                (``pipeline/copias.py``)
 - ``balanco``   ativo = passivo + patrimônio líquido, e os grupos somam o total, em cada entrega
 - ``resultado`` os subtotais da demonstração do resultado somam, do resultado bruto ao lucro líquido
 - ``prazo``     até quando vão as demonstrações, contra o trimestre mais recente entregue à CVM
@@ -25,7 +27,7 @@ from datetime import date
 
 import duckdb
 
-from . import acoes
+from . import acoes, copias
 from .util import log
 
 YEARS = 6                 # janela das conferências de balanço e resultado: o que a ficha mostra
@@ -33,16 +35,13 @@ TOL = "greatest(2, 0.0005 * abs(base))"   # R$ 2 mil ou 0,05% da base: arredonda
 JUMP = 200                # variação de um exercício para o outro que só erro de escala ou início de operação explica
 SHELL = 5_000             # ativo de até R$ 5 milhões: companhia ainda sem operação
 ITEMS = {"acoes": "Quantidade de ações", "lpa": "Lucro por ação", "lucro": "Lucro dos controladores",
-         "ebitda": "EBITDA", "escala": "Escala e período das entregas", "balanco": "Balanço fecha",
+         "ebitda": "EBITDA", "escala": "Escala e período das entregas", "copias": "Cópias da entrega",
+         "balanco": "Balanço fecha",
          "resultado": "Resultado soma", "prazo": "Demonstrações em dia", "cotacao": "Cotação"}
 
 # Subtotais da demonstração do resultado por modelo de contas: (total, parcelas). Só entram identidades que valem
 # em todas as versões do plano de contas do modelo.
-DRE = {
-    "geral": [(3, (1, 2)), (5, (3, 4)), (7, (5, 6)), (9, (7, 8)), (11, (9, 10))],
-    "banco": [(3, (1, 2)), (5, (3, 4)), (7, (5, 6))],
-    "seguradora": [(3, (1, 2)), (7, (3, 4, 5, 6)), (9, (7, 8)), (11, (9, 10)), (13, (11, 12))],
-}
+DRE = copias.DRE          # subtotais do resultado por modelo: os mesmos que decidem entre cópias de uma entrega
 MESES = ("jan", "fev", "mar", "abr", "mai", "jun", "jul", "ago", "set", "out", "nov", "dez")
 
 
@@ -78,6 +77,51 @@ def _doc(doc: str, d: date) -> str:
 
 def _list(parts: list[str], limit: int = 4) -> str:
     return ", ".join(parts[:limit]) + (f" e mais {len(parts) - limit}" if len(parts) > limit else "")
+
+
+def _valor(x: float | None) -> str:
+    """Valor de uma conta como veio (R$ mil, ou reais por ação), ou a falta dela numa cópia."""
+    if x is None:
+        return "ausente"
+    return _num(x, 0 if float(x).is_integer() else 2)
+
+
+def copias_verdict(entregas: list[tuple], contas: list[tuple], desde: int) -> tuple[str, str]:
+    """Nível e frase da conferência de cópias.
+
+    ``entregas``: ``(doc, dt_refer, cópias)`` das entregas que vieram repetidas, da mais recente para trás;
+    ``contas``: ``(doc, dt_refer, código, descrição, como, valor que ficou, candidatos)`` das contas em que as
+    cópias divergem. Decidida com evidência é nota; aposta (maioria, cópia preenchida) ou sem critério, atenção,
+    a não ser que a diferença entre as cópias caiba no arredondamento (até R$ 1,5 mil; o lucro por ação, que é em
+    reais por ação, nunca cabe).
+    """
+    if not entregas:
+        return "ok", f"Cada conta aparece uma só vez nas demonstrações entregues desde {desde}."
+    onde = _list([_doc(doc, dt) for doc, dt, _ in entregas])
+    n = max(k for _, _, k in entregas)
+    base = f"A base da CVM traz {onde} em até {n} cópias da mesma demonstração"
+    if not contas:
+        return "ok", base + ", todas iguais: cada conta entra uma vez."
+    por: dict[str, int] = defaultdict(int)
+    for c in contas:
+        por[c[4]] += 1
+    frase = base + f", e as cópias divergem em {len(contas)} " + ("conta" if len(contas) == 1 else "contas") + "."
+    firmes = [f"{por[k]} {copias.COMO[k]}" for k in ("soma", "comparativo", "outra") if por[k]]
+    if firmes:
+        frase += " Decididas com evidência: " + "; ".join(firmes) + "."
+    soltas = [c for k in ("indefinida", "maioria", "preenchida") for c in contas if c[4] == k]
+    if not soltas:
+        return "nota", frase
+    apostas = "; ".join(f"{por[k]} {copias.COMO[k]}" for k in ("maioria", "preenchida", "indefinida") if por[k])
+    grandes = [c for c in soltas
+               if c[2].startswith("3.99") or max(v or 0.0 for v in c[6]) - min(v or 0.0 for v in c[6]) > copias.TOL]
+    if not grandes:
+        return "nota", frase + f" Sem confirmação: {apostas}; a diferença entre as cópias não passa de R$ 1,5 mil."
+    exemplos = "; ".join(f"{conta} {ds} no {_doc(doc, dt)}: {' ou '.join(_valor(v) for v in cand)}, ficou {_valor(valor)}"
+                         for doc, dt, conta, ds, _, valor, cand in grandes[:3])
+    resto = f"; e mais {len(grandes) - 3}" if len(grandes) > 3 else ""
+    return "atencao", (frase + f" Sem confirmação: {apostas} ({exemplos}{resto}). Confira no documento original antes de "
+                               "usar esses números.")
 
 
 def _columns(con: duckdb.DuckDBPyConnection, table: str) -> set[str]:
@@ -396,6 +440,25 @@ def build(con: duckdb.DuckDBPyConnection) -> None:
         else:
             rows.append((cd, "escala", "ok", f"Escala declarada coerente entre as entregas desde {since.year}."))
 
+    # ------------------------------------------------------------------ cópias da entrega
+    # Só a visão que o terminal usa de cada entrega (consolidado ou individual): é dela que saem os números.
+    repetidas: dict[int, list] = defaultdict(list)
+    divergem: dict[int, list] = defaultdict(list)
+    if "fin_copias" in {r[0] for r in con.execute("SELECT table_name FROM information_schema.tables").fetchall()}:
+        usada = "(SELECT DISTINCT cd_cvm, doc, dt_refer, consol FROM fin_raw) u USING (cd_cvm, doc, dt_refer, consol)"
+        for cd, doc, dt, k in con.execute(f"""
+            SELECT cd_cvm, doc, dt_refer, copias FROM fin_copias JOIN {usada} WHERE dt_refer >= ?
+            ORDER BY cd_cvm, dt_refer DESC, doc
+        """, [since]).fetchall():
+            repetidas[cd].append((doc, dt, k))
+        for cd, doc, dt, conta, ds, como, vl, cand in con.execute(f"""
+            SELECT cd_cvm, doc, dt_refer, cd_conta, ds_conta, como, vl, candidatos FROM fin_copia JOIN {usada}
+            WHERE dt_refer >= ? ORDER BY cd_cvm, dt_refer DESC, doc, stmt, cd_conta, dt_ini NULLS FIRST, dt_fim
+        """, [since]).fetchall():
+            divergem[cd].append((doc, dt, conta, ds, como, vl, cand))
+    for cd in universe:
+        rows.append((cd, "copias", *copias_verdict(repetidas.get(cd, []), divergem.get(cd, []), since.year)))
+
     # ------------------------------------------------------------------ balanço
     bal: dict[int, list] = defaultdict(list)
     for cd, doc, dt, bad in con.execute(f"""
@@ -589,6 +652,17 @@ def build(con: duckdb.DuckDBPyConnection) -> None:
     log("auditoria: " + f"{len(rows):,} conferências; nas listadas — " + ", ".join(f"{k} {v:,}" for k, v in sorted(counts)))
 
 
+def copias_resumo(con: duckdb.DuckDBPyConnection) -> dict | None:
+    """Quantas entregas a base da CVM trouxe em cópias, e como ficaram as contas em que as cópias divergem."""
+    tabelas = {r[0] for r in con.execute("SELECT table_name FROM information_schema.tables").fetchall()}
+    if not {"fin_copias", "fin_copia"} <= tabelas:
+        return None
+    confirmada = ", ".join(f"'{k}'" for k in copias.CONFIRMADA)
+    entregas = con.execute("SELECT count(*) FROM (SELECT DISTINCT cd_cvm, doc, dt_refer FROM fin_copias)").fetchone()[0]
+    contas, evidencia = con.execute(f"SELECT count(*), count(*) FILTER (como IN ({confirmada})) FROM fin_copia").fetchone()
+    return {"entregas": entregas, "contas": contas, "com_evidencia": evidencia, "sem_confirmacao": contas - evidencia}
+
+
 def export(con: duckdb.DuckDBPyConnection) -> dict:
     """``auditoria.json``: resumo por conferência (listadas e todas) e a lista do que não está ``ok``."""
     from . import export as E
@@ -611,7 +685,9 @@ def export(con: duckdb.DuckDBPyConnection) -> dict:
         WHERE a.nivel <> 'ok' AND (len(e.tickers) > 0 OR a.nivel = 'atencao')
         ORDER BY CASE a.nivel WHEN 'atencao' THEN 0 ELSE 1 END, e.receita DESC NULLS LAST, a.cd_cvm, a.item
     """)
+    em_copias = copias_resumo(con)
     out = {"itens": {k: resumo[k] for k in ITEMS if k in resumo}, "entregas": entregas,
+           **({"copias": em_copias} if em_copias else {}),
            "companhias": dict(zip(("listadas", "todas"), con.execute(
                "SELECT count(*) FILTER (len(tickers) > 0), count(*) FROM empresa").fetchone())), **linhas}
     E.dump("auditoria.json", out)

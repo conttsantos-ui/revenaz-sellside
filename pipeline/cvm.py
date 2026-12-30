@@ -19,7 +19,7 @@ from pathlib import Path
 
 import duckdb
 
-from . import config
+from . import config, copias
 from .util import fetch, log, to_utf8, unzip
 
 RAW = config.RAW / "cvm"
@@ -111,6 +111,7 @@ def load_financials(con: duckdb.DuckDBPyConnection, *, only_years: set[int] | No
                                '{doc.upper()}' AS doc,
                                '{consol}' AS consol,
                                '{stmt[:3]}' AS stmt,
+                               '{stmt[4:]}' AS metodo,
                                CAST(DT_REFER AS DATE) AS dt_refer,
                                CAST(VERSAO AS INTEGER) AS versao,
                                {dt_ini} AS dt_ini,
@@ -127,16 +128,25 @@ def load_financials(con: duckdb.DuckDBPyConnection, *, only_years: set[int] | No
             if not selects:
                 continue
             union = " UNION ALL ".join(selects)
-            # Reapresentações: fica só a versão mais recente de cada documento.
+            # Reapresentações: fica só a versão mais recente de cada documento. Fluxo de caixa: a entrega usa um
+            # método só; as poucas que aparecem nos dois arquivos (direto e indireto) ficam com o indireto, que é o
+            # de quase todas as companhias e o que a padronização lê. Os códigos são os mesmos nos dois métodos e
+            # querem dizer coisas diferentes: juntos, viram contas repetidas com valores que não se somam.
             con.execute(f"""
                 COPY (
                     WITH raw AS ({union}),
                     latest AS (
                         SELECT cd_cvm, dt_refer, max(versao) AS versao FROM raw GROUP BY ALL
+                    ),
+                    indireto AS (
+                        SELECT DISTINCT cd_cvm, dt_refer, versao, consol, true AS tem FROM raw WHERE metodo = 'MI'
                     )
-                    SELECT raw.* FROM raw JOIN latest USING (cd_cvm, dt_refer, versao)
-                    WHERE vl IS NOT NULL
-                    ORDER BY cd_cvm, dt_refer, stmt, consol, cd_conta
+                    SELECT raw.* EXCLUDE (metodo)
+                    FROM raw JOIN latest USING (cd_cvm, dt_refer, versao)
+                    LEFT JOIN indireto USING (cd_cvm, dt_refer, versao, consol)
+                    WHERE vl IS NOT NULL AND NOT (metodo = 'MD' AND coalesce(tem, false))
+                    -- ordem completa: a mesma base bruta grava sempre o mesmo arquivo
+                    ORDER BY cd_cvm, dt_refer, stmt, consol, cd_conta, dt_ini, dt_fim, ds_conta, vl
                 ) TO '{dest}' (FORMAT parquet, COMPRESSION zstd)
             """)
             rows = con.execute(f"SELECT count(*) FROM '{dest}'").fetchone()[0]
@@ -209,9 +219,10 @@ def load_scales(con: duckdb.DuckDBPyConnection, *, only_years: set[int] | None =
                 COPY (
                     WITH raw AS ({" UNION ALL ".join(selects)}),
                     latest AS (SELECT cd_cvm, dt_refer, max(versao) AS versao FROM raw GROUP BY ALL)
-                    SELECT cd_cvm, doc, consol, dt_refer, versao, any_value(escala) AS escala,
+                    -- entrega que veio em cópias com valores diferentes: fica o maior, e não o que a leitura trouxer
+                    SELECT cd_cvm, doc, consol, dt_refer, versao, min(escala) AS escala,
                            max(ativo) FILTER (corrente) AS ativo,
-                           arg_max(ativo, dt_fim) FILTER (NOT corrente) AS ativo_ant,
+                           arg_max(ativo, (dt_fim, ativo)) FILTER (NOT corrente) AS ativo_ant,
                            max(dt_fim) FILTER (NOT corrente) AS dt_ant
                     FROM raw JOIN latest USING (cd_cvm, dt_refer, versao)
                     GROUP BY cd_cvm, doc, consol, dt_refer, versao
@@ -219,6 +230,72 @@ def load_scales(con: duckdb.DuckDBPyConnection, *, only_years: set[int] | None =
                 ) TO '{dest}' (FORMAT parquet)
             """)
     log("cvm: escala declarada das entregas conferida em " + str(len(list(target.glob("esc_*.parquet")))) + " arquivos")
+
+
+def load_comparatives(con: duckdb.DuckDBPyConnection) -> None:
+    """Comparativos das entregas das companhias com entrega em cópias → ``warehouse/cvm/fin/comparativo.parquet``.
+
+    Toda entrega repete o período anterior ao lado do corrente (``ORDEM_EXERC = 'PENÚLTIMO'``). Quando a base traz
+    uma entrega em cópias que divergem, o que a entrega seguinte da própria companhia repete para aquele período é
+    a evidência independente de qual valor vale (``pipeline/copias.py``). Só as companhias com alguma demonstração
+    em cópias entram; valores na escala declarada (R$ mil), sem a correção de ``pipeline/escala.py``.
+    """
+    target = OUT / "fin"
+    dest = target / "comparativo.parquet"
+    lidas = sorted(target.glob("dfp_*.parquet")) + sorted(target.glob("itr_*.parquet"))
+    if not lidas or (dest.exists() and dest.stat().st_mtime >= max(f.stat().st_mtime for f in lidas)):
+        return
+    raiz = ", ".join(f"'{c}'" for c in copias.RAIZ)
+    cds = [r[0] for r in con.execute(f"""
+        SELECT DISTINCT cd_cvm FROM (
+            SELECT cd_cvm FROM read_parquet([{", ".join(f"'{f}'" for f in lidas)}]) WHERE cd_conta IN ({raiz})
+            GROUP BY cd_cvm, doc, consol, stmt, dt_refer, dt_ini, dt_fim HAVING count(*) > 1)
+        ORDER BY 1
+    """).fetchall()]
+    con.execute("""
+        CREATE OR REPLACE TEMP TABLE cmp_raw (cd_cvm INTEGER, doc VARCHAR, consol VARCHAR, stmt VARCHAR, metodo VARCHAR,
+            dt_refer DATE, versao INTEGER, dt_ini DATE, dt_fim DATE, cd_conta VARCHAR, ds_conta VARCHAR, vl DOUBLE)
+    """)
+    for doc, first in (("dfp", config.FIRST_DFP_YEAR), ("itr", config.FIRST_ITR_YEAR)):
+        for year in config.years(first) if cds else []:
+            zip_path = RAW / f"{doc}_cia_aberta_{year}.zip"
+            if not zip_path.exists():
+                continue
+            wanted = {f"{doc}_cia_aberta_{s}_{c}_{year}.csv" for s in STATEMENTS for c in ("con", "ind")}
+            folder = _extract(zip_path.name, lambda n: n in wanted)
+            for stmt in STATEMENTS:
+                for consol in ("con", "ind"):
+                    path = folder / f"{doc}_cia_aberta_{stmt}_{consol}_{year}.csv"
+                    if not path.exists() or path.stat().st_size < 200:
+                        continue
+                    header = path.open(encoding="utf-8").readline()
+                    dt_ini = "TRY_CAST(DT_INI_EXERC AS DATE)" if "DT_INI_EXERC" in header else "CAST(NULL AS DATE)"
+                    con.execute(f"""
+                        INSERT INTO cmp_raw
+                        SELECT CAST(CD_CVM AS INTEGER), '{doc.upper()}', '{consol}', '{stmt[:3]}', '{stmt[4:]}',
+                               CAST(DT_REFER AS DATE), CAST(VERSAO AS INTEGER), {dt_ini}, TRY_CAST(DT_FIM_EXERC AS DATE),
+                               CD_CONTA, trim(DS_CONTA),
+                               TRY_CAST(VL_CONTA AS DOUBLE) * CASE WHEN upper(ESCALA_MOEDA) LIKE 'UNI%' THEN 0.001 ELSE 1 END
+                        FROM {csv(path)}
+                        WHERE ORDEM_EXERC NOT LIKE '_LTIMO' AND length(CD_CONTA) <= {MAX_ACCOUNT_LEN}
+                          AND TRY_CAST(CD_CVM AS INTEGER) IN ({", ".join(map(str, cds))})
+                    """)
+    # As mesmas regras da carga das demonstrações: a última versão de cada entrega, e o método indireto quando a
+    # entrega traz o fluxo de caixa nos dois.
+    con.execute(f"""
+        COPY (
+            WITH latest AS (SELECT cd_cvm, doc, dt_refer, max(versao) AS versao FROM cmp_raw GROUP BY ALL),
+            indireto AS (SELECT DISTINCT cd_cvm, doc, dt_refer, versao, consol, true AS tem FROM cmp_raw WHERE metodo = 'MI')
+            SELECT c.* EXCLUDE (metodo)
+            FROM cmp_raw c JOIN latest USING (cd_cvm, doc, dt_refer, versao)
+            LEFT JOIN indireto USING (cd_cvm, doc, dt_refer, versao, consol)
+            WHERE vl IS NOT NULL AND dt_fim IS NOT NULL AND NOT (metodo = 'MD' AND coalesce(tem, false))
+            ORDER BY cd_cvm, dt_refer, doc, stmt, consol, cd_conta, dt_ini, dt_fim, ds_conta, vl
+        ) TO '{dest}' (FORMAT parquet, COMPRESSION zstd)
+    """)
+    rows = con.execute(f"SELECT count(*) FROM '{dest}'").fetchone()[0]
+    con.execute("DROP TABLE cmp_raw")
+    log(f"cvm: comparativos de {len(cds)} companhias com entrega em cópias — {rows:,} linhas")
 
 
 def load_registry(con: duckdb.DuckDBPyConnection) -> None:
@@ -280,7 +357,10 @@ FCA_TABLES = {
 
 def _load_forms(con: duckdb.DuckDBPyConnection, doc: str, tables: dict[str, str]) -> None:
     OUT.mkdir(parents=True, exist_ok=True)
-    years = config.years(config.THIS_YEAR - config.FRE_LOOKBACK_YEARS + 1)
+    # Os últimos exercícios com arquivo baixado. A janela segue os dados e não o calendário: na virada do ano o
+    # arquivo novo ainda não existe, e o mais antigo não pode sair da conta antes de ele chegar.
+    years = [y for y in config.years(config.FIRST_DFP_YEAR)
+             if (RAW / f"{doc}_cia_aberta_{y}.zip").exists()][-config.FRE_LOOKBACK_YEARS:]
     for suffix, table in tables.items():
         parts = []
         for year in years:
@@ -344,5 +424,6 @@ def load(con: duckdb.DuckDBPyConnection) -> None:
     load_registry(con)
     load_financials(con)
     load_scales(con)
+    load_comparatives(con)
     load_forms(con)
     load_filings(con)

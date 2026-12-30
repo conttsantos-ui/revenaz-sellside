@@ -80,7 +80,11 @@ def share_counts(con: duckdb.DuckDBPyConnection, today: date | None = None) -> N
     data do evento em ``t0``): cotação na base nova vezes quantidade na base antiga daria um valor de mercado
     errado na proporção do evento.
     """
-    today = today or date.today()
+    # "Hoje" é o dia da última entrega de formulário de referência na base, e não o dia em que o pipeline roda:
+    # a mesma base bruta tem de dar o mesmo resultado em qualquer data.
+    if today is None:
+        (ultimo,) = con.execute(f"SELECT max(TRY_CAST(DT_RECEB AS DATE)) FROM '{W}/fre_idx.parquet'").fetchone()
+        today = ultimo or date.today()
     # Grupamentos e desdobramentos marcados pela B3, por companhia: (data, razão de preços média das classes).
     marks: dict[int, list] = defaultdict(list)
     marked: set[int] = set()
@@ -131,11 +135,11 @@ def share_counts(con: duckdb.DuckDBPyConnection, today: date | None = None) -> N
             WHERE stmt = 'DRE' AND cd_conta LIKE '3.99.01%'
             QUALIFY dense_rank() OVER (PARTITION BY cd_cvm ORDER BY dt_refer DESC, doc) = 1)
         SELECT f.cd_cvm, f.consol, f.dt_ini, f.dt_fim,
-               first(f.vl ORDER BY f.cd_conta) FILTER (f.cd_conta LIKE '3.99.01.%' AND f.vl <> 0
+               first(f.vl ORDER BY f.cd_conta, f.vl) FILTER (f.cd_conta LIKE '3.99.01.%' AND f.vl <> 0
                    AND regexp_matches(upper(trim(f.ds_conta)), '^(ON|ORD)')),
-               first(f.vl ORDER BY f.cd_conta) FILTER (f.cd_conta LIKE '3.99.01.%' AND f.vl <> 0
+               first(f.vl ORDER BY f.cd_conta, f.vl) FILTER (f.cd_conta LIKE '3.99.01.%' AND f.vl <> 0
                    AND regexp_matches(upper(trim(f.ds_conta)), '^(PN|PREF)')),
-               first(f.vl ORDER BY f.cd_conta) FILTER (f.cd_conta LIKE '3.99.01.%' AND f.vl <> 0),
+               first(f.vl ORDER BY f.cd_conta, f.vl) FILTER (f.cd_conta LIKE '3.99.01.%' AND f.vl <> 0),
                max(f.vl) FILTER (length(f.cd_conta) = 7 AND f.ds_norm LIKE 'atribuido a%socios da empresa controladora%'),
                max(f.vl) FILTER (length(f.cd_conta) = 7 AND f.ds_norm LIKE 'atribuido a%socios nao controladores%'),
                max(f.vl) FILTER (length(f.cd_conta) = 4 AND regexp_matches(f.ds_norm,
@@ -234,15 +238,21 @@ def build(con: duckdb.DuckDBPyConnection) -> None:
     """)
     # Códigos de negociação vêm do estágio ``mercado`` (FCA conferido com as carteiras de fundos).
     if not con.execute("""SELECT count(*) FROM information_schema.columns
-                          WHERE table_name = 'empresa_ticker' AND column_name = 'fundos'""").fetchone()[0]:
+                          WHERE table_name = 'empresa_ticker' AND column_name = 'vigente'""").fetchone()[0]:
         from . import mercado
         mercado.build(con)
     con.execute(f"""
         CREATE OR REPLACE TEMP TABLE dri AS
-        SELECT d.cd_cvm, any_value(trim(r.Responsavel)) AS dri_nome, any_value(nullif(trim(r.Email), '')) AS dri_email
+        -- O formulário guarda o histórico dos diretores: vale quem está no cargo (sem data de fim), o de posse mais
+        -- recente; nome e e-mail saem da mesma linha.
+        SELECT d.cd_cvm, trim(r.Responsavel) AS dri_nome, nullif(trim(r.Email), '') AS dri_email
         FROM '{W}/fca_dri.parquet' r JOIN fca_doc d ON d.id_doc = r.ID_Documento
         WHERE r.Tipo_Responsavel ILIKE '%Rela%Investidores%'
-        GROUP BY d.cd_cvm
+        QUALIFY row_number() OVER (
+            PARTITION BY d.cd_cvm
+            ORDER BY (coalesce(trim(r.Data_Fim_Atuacao), '') = '') DESC,
+                     TRY_CAST(trim(r.Data_Inicio_Atuacao) AS DATE) DESC NULLS LAST,
+                     trim(r.Responsavel), nullif(trim(r.Email), '') NULLS LAST) = 1
     """)
 
     # ------------------------------------------------------------------ FRE mais recente
@@ -376,8 +386,10 @@ def build(con: duckdb.DuckDBPyConnection) -> None:
                coalesce(r.dri_nome, c.dri) AS dri_nome, coalesce(r.dri_email, c.email) AS dri_email,
                -- o código mais presente nas carteiras de fundos vem primeiro (PETR4 antes de PETR3)
                (SELECT list(t.ticker ORDER BY t.fundos DESC, t.ticker) FROM empresa_ticker t WHERE t.cd_cvm = c.cd_cvm) AS tickers,
-               (SELECT any_value(t.segmento) FROM empresa_ticker t
-                 WHERE t.cd_cvm = c.cd_cvm AND t.segmento IS NOT NULL) AS segmento,
+               -- segmento de listagem: o do código em vigor de início mais recente (o histórico fica para trás)
+               (SELECT (list(t.segmento ORDER BY t.vigente DESC NULLS LAST, t.dt_inicio DESC NULLS LAST,
+                                              t.fundos DESC, t.ticker))[1]
+                  FROM empresa_ticker t WHERE t.cd_cvm = c.cd_cvm AND t.segmento IS NOT NULL) AS segmento,
                e.empregados, ff.free_float, ff.acionistas_pf, ff.acionistas_pj, ff.acionistas_inst,
                k.dt_acoes, k.on_total, k.pn_total, k.total AS acoes_total, k.treasury AS acoes_tesouraria,
                k.fonte AS acoes_fonte, k.estado AS acoes_estado, k.alt_total AS acoes_alt, k.alt_dt AS acoes_alt_dt,

@@ -15,6 +15,7 @@ from __future__ import annotations
 import duckdb
 
 from . import config
+from .cvm_fundos import registro
 from .util import log, norm_name
 
 W = config.WAREHOUSE / "cvm"
@@ -54,17 +55,18 @@ def build(con: duckdb.DuckDBPyConnection) -> None:
         CREATE OR REPLACE TEMP TABLE fip_base AS
         WITH ult AS (
             SELECT * FROM '{W}/fip_informe.parquet'
-            QUALIFY row_number() OVER (PARTITION BY cnpj ORDER BY dt DESC) = 1
+            QUALIFY row_number() OVER (PARTITION BY cnpj ORDER BY dt DESC, pl DESC NULLS LAST, nome NULLS LAST) = 1
         ),
         classe AS (
             -- pós-RCVM 175 o informe vem pelo CNPJ da classe: o id interno leva ao fundo e ao gestor
             SELECT c.cnpj, i.cnpj AS cnpj_fundo, c.classificacao, c.situacao
             FROM '{W}/fundo_classe.parquet' c JOIN '{W}/fundo_ids.parquet' i USING (id_fundo)
-            QUALIFY row_number() OVER (PARTITION BY c.cnpj ORDER BY c.dt_pl DESC NULLS LAST) = 1
+            QUALIFY row_number() OVER (PARTITION BY c.cnpj ORDER BY c.dt_pl DESC NULLS LAST, i.cnpj,
+                                                                    c.classificacao NULLS LAST, c.situacao NULLS LAST) = 1
         ),
         reg AS (
-            SELECT * FROM '{W}/fundo_registro.parquet'
-            QUALIFY row_number() OVER (PARTITION BY cnpj ORDER BY dt_registro DESC NULLS LAST) = 1
+            -- uma linha por fundo: registro em funcionamento, mais recente; na cogestão, a gestora de mais fundos
+            SELECT * FROM {registro(W / 'fundo_registro.parquet')}
         )
         SELECT u.cnpj, coalesce(r.nome, r2.nome, u.nome) AS nome, u.dt, u.pl,
                u.capital_comprometido, u.capital_subscrito, u.capital_integralizado, u.cotistas,
@@ -104,24 +106,7 @@ def build(con: duckdb.DuckDBPyConnection) -> None:
         FROM '{W}/fip_informe.parquet'
         QUALIFY row_number() OVER (PARTITION BY cnpj, year(dt) ORDER BY dt DESC) = 1
     """)
-    # Gestoras: agrupadas pelo CNPJ do gestor; o nome exibido é o mais frequente.
-    con.execute("""
-        CREATE OR REPLACE TABLE gestora AS
-        SELECT coalesce(cnpj_gestor, 'nome:' || gestor_norm) AS id,
-               mode(gestor) AS nome,
-               any_value(cnpj_gestor) AS cnpj,
-               count(*) FILTER (ativo) AS fundos,
-               count(*) AS fundos_historico,
-               sum(pl) FILTER (ativo AND NOT pl_suspeito) AS pl,
-               sum(capital_comprometido) FILTER (ativo AND NOT pl_suspeito AND NOT capital_suspeito) AS capital_comprometido,
-               sum(capital_integralizado) FILTER (ativo AND NOT pl_suspeito) AS capital_integralizado,
-               sum(capital_a_chamar) FILTER (ativo AND NOT pl_suspeito AND NOT capital_suspeito) AS capital_a_chamar,
-               min(dt_registro) AS desde,
-               mode(tipo) FILTER (ativo) AS tipo_predominante
-        FROM fip
-        WHERE gestor IS NOT NULL
-        GROUP BY 1
-    """)
+    gestoras(con)
 
     if (W / "oferta.parquet").exists():
         con.execute(f"""
@@ -149,3 +134,44 @@ def build(con: duckdb.DuckDBPyConnection) -> None:
         "SELECT (SELECT count(*) FROM fip), (SELECT count(*) FROM fip WHERE ativo), (SELECT count(*) FROM gestora WHERE fundos > 0)"
     ).fetchone()
     log(f"fundos: {n:,} FIPs ({ativos:,} ativos) de {g:,} gestoras")
+
+
+def gestoras(con: duckdb.DuckDBPyConnection) -> None:
+    """
+    Tabela ``gestora``, a partir de ``fip``: fundos agrupados pelo CNPJ do gestor (sem CNPJ, pelo nome padronizado).
+    O nome exibido é o mais frequente e a estratégia predominante é a de mais fundos ativos; os empates têm critério
+    (ordem alfabética; maior patrimônio, depois ordem alfabética) para a mesma base dar sempre a mesma resposta.
+    """
+    con.execute("""
+        CREATE OR REPLACE TABLE gestora AS
+        WITH f AS (
+            SELECT *, coalesce(cnpj_gestor, 'nome:' || gestor_norm) AS id FROM fip WHERE gestor IS NOT NULL
+        ),
+        nm AS (
+            SELECT id, gestor AS nome FROM (SELECT id, gestor, count(*) AS n FROM f GROUP BY 1, 2)
+            QUALIFY row_number() OVER (PARTITION BY id ORDER BY n DESC, gestor) = 1
+        ),
+        tp AS (
+            SELECT id, tipo AS tipo_predominante FROM (
+                SELECT id, tipo, count(*) AS n, coalesce(sum(pl ORDER BY cnpj, pl) FILTER (NOT pl_suspeito), 0) AS pl
+                FROM f WHERE ativo GROUP BY 1, 2)
+            QUALIFY row_number() OVER (PARTITION BY id ORDER BY n DESC, round(pl) DESC, tipo) = 1
+        )
+        SELECT f.id,
+               min(n.nome) AS nome,                       -- um só por gestora (nm)
+               max(f.cnpj_gestor) AS cnpj,
+               count(*) FILTER (ativo) AS fundos,
+               count(*) AS fundos_historico,
+               -- somas na ordem do CNPJ do fundo: soma de ponto flutuante em outra ordem muda o último algarismo
+               sum(pl ORDER BY f.cnpj, pl) FILTER (ativo AND NOT pl_suspeito) AS pl,
+               sum(capital_comprometido ORDER BY f.cnpj, capital_comprometido)
+                   FILTER (ativo AND NOT pl_suspeito AND NOT capital_suspeito) AS capital_comprometido,
+               sum(capital_integralizado ORDER BY f.cnpj, capital_integralizado)
+                   FILTER (ativo AND NOT pl_suspeito) AS capital_integralizado,
+               sum(capital_a_chamar ORDER BY f.cnpj, capital_a_chamar)
+                   FILTER (ativo AND NOT pl_suspeito AND NOT capital_suspeito) AS capital_a_chamar,
+               min(dt_registro) AS desde,
+               min(t.tipo_predominante) AS tipo_predominante   -- idem (tp)
+        FROM f JOIN nm n USING (id) LEFT JOIN tp t USING (id)
+        GROUP BY f.id
+    """)

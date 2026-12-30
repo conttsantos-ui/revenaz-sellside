@@ -22,6 +22,7 @@ import re
 import duckdb
 
 from . import b3, config
+from .cvm_fundos import registro
 from .util import log
 
 W = config.WAREHOUSE / "cvm"
@@ -41,6 +42,14 @@ TICKER = r"^[A-Z][A-Z0-9]{3}([3-8]|11|3[1-5])$"
 MIN_FUNDS = 3       # fundos que precisam carregar o papel para valor ÷ quantidade valer como cotação
 MAX_SPREAD = 0.01   # dispersão tolerada entre eles (intervalo interquartil ÷ mediana)
 NEGLIGIBLE_CLASS = 0.001  # classe com menos de 0,1% das ações não precisa de cotação própria
+# Entre as linhas do formulário cadastral para o mesmo código (ou a mesma companhia), a que vale: em negociação,
+# listada, de início mais recente. O resto da ordem só existe para a escolha nunca depender da ordem de leitura.
+MELHOR_LINHA = ("vigente DESC, listado DESC, dt_inicio DESC NULLS LAST, dt_listagem DESC NULLS LAST, "
+                "segmento NULLS LAST, mercado NULLS LAST, tipo NULLS LAST")
+# Espécie do valor mobiliário, pelo texto do formulário cadastral ou das carteiras de fundos ({tipo} = a coluna).
+E_ACAO = "regexp_matches(lower(strip_accents({tipo})), '^(acoes|acao|units?|certificados? de deposito|bdr)')"
+E_PN = "regexp_matches(lower(strip_accents({tipo})), '^(acoes preferenciais|acao preferencial)')"
+E_BONUS = "regexp_matches(lower(strip_accents({tipo})), '^bonus')"
 PRICE_APLIC = ("Ações", "Certificado ou recibo de depósito de valores mobiliários",
                "Brazilian Depository Receipt - BDR")
 
@@ -305,19 +314,33 @@ def build(con: duckdb.DuckDBPyConnection) -> None:
                trim(v.Valor_Mobiliario) AS tipo,
                nullif(trim(v.Mercado), '') AS mercado, nullif(trim(v.Segmento), '') AS segmento,
                coalesce(trim(v.Data_Fim_Negociacao), '') = '' AS vigente,
+               coalesce(trim(v.Data_Fim_Listagem), '') = '' AS listado,
+               TRY_CAST(trim(v.Data_Inicio_Negociacao) AS DATE) AS dt_inicio,
+               TRY_CAST(trim(v.Data_Inicio_Listagem) AS DATE) AS dt_listagem,
                nullif(trim(v.Composicao_BDR_Unit), '') AS composicao
         FROM '{W}/fca_valores.parquet' v JOIN doc d ON d.id_doc = v.ID_Documento
         WHERE d.cd_cvm IS NOT NULL
     """)
     # Raiz do código → companhia. Vale qualquer versão do FCA (pega códigos antigos, como ELET antes de AXIA).
+    # Duas companhias com a mesma raiz: fica a que a declara no formulário atual, depois a que a tem em negociação,
+    # depois o registro mais novo na CVM. O critério é fixo para a base não mudar de uma geração para outra.
     con.execute("""
         CREATE OR REPLACE TEMP TABLE raiz AS
-        SELECT substr(ticker, 1, 4) AS raiz, arg_max(cd_cvm, CASE WHEN atual THEN 2 ELSE 1 END) AS cd_cvm
-        FROM fca_tk
-        WHERE regexp_matches(ticker, '^[A-Z][A-Z0-9]{3}([0-9]{1,2})?$')
-        GROUP BY 1
+        SELECT raiz, cd_cvm, n_atuais FROM (
+            SELECT *, count(*) FILTER (atual) OVER (PARTITION BY raiz) AS n_atuais FROM (
+                SELECT substr(ticker, 1, 4) AS raiz, cd_cvm, bool_or(atual) AS atual, bool_or(atual AND vigente) AS vigente
+                FROM fca_tk
+                WHERE regexp_matches(ticker, '^[A-Z][A-Z0-9]{3}([0-9]{1,2})?$')
+                GROUP BY 1, 2))
+        QUALIFY row_number() OVER (PARTITION BY raiz ORDER BY atual DESC, vigente DESC, cd_cvm DESC) = 1
     """)
     over = _overrides()
+    fixadas = {raiz for raiz, _ in over}
+    disputadas = [r for (r,) in con.execute("SELECT raiz FROM raiz WHERE n_atuais > 1 ORDER BY 1").fetchall() if r not in fixadas]
+    if disputadas:
+        log(f"mercado: raiz declarada por mais de uma companhia ({', '.join(disputadas)}); "
+            "ficou a de registro mais novo. Para fixar outra, use pipeline/ref/tickers.csv")
+    con.execute("ALTER TABLE raiz DROP COLUMN n_atuais")
     if over:
         con.execute("CREATE OR REPLACE TEMP TABLE raiz_ref (raiz VARCHAR, cd_cvm INTEGER)")
         con.executemany("INSERT INTO raiz_ref VALUES (?, ?)", over)
@@ -351,7 +374,7 @@ def build(con: duckdb.DuckDBPyConnection) -> None:
     price_aplic = ", ".join("'" + a + "'" for a in PRICE_APLIC)
     con.execute(f"""
         CREATE OR REPLACE TEMP TABLE cda_tk AS
-        SELECT ticker, arg_max(tipo, dt) AS tipo, max(dt) AS dt, count(DISTINCT cnpj) AS fundos, sum(vl) AS vl
+        SELECT ticker, max({{'dt': dt, 'tipo': tipo}}).tipo AS tipo, max(dt) AS dt, count(DISTINCT cnpj) AS fundos, sum(vl) AS vl
         FROM cda
         WHERE dt >= (SELECT max(dt) FROM cda) - INTERVAL 100 DAY
           AND regexp_matches(ticker, '{TICKER}') AND aplic IN ({price_aplic})
@@ -361,10 +384,17 @@ def build(con: duckdb.DuckDBPyConnection) -> None:
     con.execute(f"""
         CREATE OR REPLACE TABLE empresa_ticker AS
         WITH fca AS (
-            SELECT cd_cvm, ticker, any_value(tipo) AS tipo, any_value(mercado) AS mercado,
-                   any_value(segmento) AS segmento, bool_or(vigente) AS vigente
+            -- O formulário lista o histórico do código (o segmento antigo, com data de fim, e o atual): vale a linha
+            -- em vigor de início mais recente.
+            SELECT cd_cvm, ticker, tipo, mercado, segmento, vigente, dt_inicio
             FROM fca_tk WHERE atual AND regexp_matches(ticker, '{TICKER}')
-            GROUP BY 1, 2
+            QUALIFY row_number() OVER (PARTITION BY cd_cvm, ticker ORDER BY {MELHOR_LINHA}) = 1
+        ),
+        seg AS (
+            -- Segmento de listagem da companhia: o da linha de ação ou unit em vigor de início mais recente.
+            SELECT cd_cvm, segmento FROM fca_tk
+            WHERE atual AND segmento IS NOT NULL AND {E_ACAO.format(tipo='tipo')}
+            QUALIFY row_number() OVER (PARTITION BY cd_cvm ORDER BY {MELHOR_LINHA}) = 1
         ),
         mkt AS (
             SELECT r.cd_cvm, c.ticker, c.tipo, c.fundos
@@ -378,14 +408,18 @@ def build(con: duckdb.DuckDBPyConnection) -> None:
             SELECT cd_cvm, ticker FROM mkt WHERE length(ticker) = 5 OR ticker LIKE '____11'
         )
         SELECT t.cd_cvm, t.ticker,
-               CASE WHEN t.ticker LIKE '____3' THEN 'ON' WHEN t.ticker LIKE '____11' THEN 'UNT'
+               -- Final 11 é unit, mas a B3 também o usa para ação preferencial de classe alta (BRGE11, a classe E).
+               CASE WHEN t.ticker LIKE '____3' THEN 'ON'
+                    WHEN t.ticker LIKE '____11' THEN CASE WHEN {E_PN.format(tipo='coalesce(f.tipo, m.tipo)')} THEN 'PN' ELSE 'UNT' END
                     WHEN length(t.ticker) = 5 THEN 'PN' ELSE 'BDR' END AS classe,
                coalesce(f.tipo, m.tipo) AS tipo, f.mercado,
-               coalesce(f.segmento, (SELECT any_value(x.segmento) FROM fca_tk x
-                                      WHERE x.cd_cvm = t.cd_cvm AND x.atual AND x.segmento IS NOT NULL
-                                        AND x.tipo NOT ILIKE 'Deb%' AND x.tipo NOT ILIKE 'Nota%')) AS segmento,
-               m.ticker IS NOT NULL AS negociado, coalesce(m.fundos, 0) AS fundos
+               coalesce(f.segmento, s.segmento) AS segmento,
+               m.ticker IS NOT NULL AS negociado, coalesce(m.fundos, 0) AS fundos,
+               f.vigente, f.dt_inicio
         FROM todos t LEFT JOIN fca f USING (cd_cvm, ticker) LEFT JOIN mkt m USING (cd_cvm, ticker)
+        LEFT JOIN seg s USING (cd_cvm)
+        -- Bônus de subscrição também leva final 11 e não é ação: fora do cadastro, para ninguém o tomar por unit.
+        WHERE NOT {E_BONUS.format(tipo="coalesce(f.tipo, m.tipo, '')")}
     """)
 
     # ------------------------------------------------------------------ cotações de fim de mês
@@ -412,17 +446,18 @@ def build(con: duckdb.DuckDBPyConnection) -> None:
     # ------------------------------------------------------------------ fundos detentores
     registry = all((W / f).exists() for f in ("fundo_classe.parquet", "fundo_ids.parquet", "fundo_registro.parquet"))
     if registry:
+        reg = registro(W / "fundo_registro.parquet", com_gestor=True)   # uma linha por fundo (ver a cogestão lá)
         legacy = (f"UNION ALL SELECT cnpj, gestor, cnpj_gestor, 3 FROM '{W}/fundo_cad_legado.parquet' WHERE gestor IS NOT NULL"
                   if (W / "fundo_cad_legado.parquet").exists() else "")
         con.execute(f"""
             CREATE OR REPLACE TEMP TABLE fundo_gestor AS
-            SELECT cnpj, arg_min(gestor, p) AS gestor, arg_min(cnpj_gestor, p) AS cnpj_gestor FROM (
+            SELECT cnpj, gestor, cnpj_gestor FROM (
                 SELECT k.cnpj, f.gestor, f.cnpj_gestor, 1 AS p
                 FROM '{W}/fundo_classe.parquet' k JOIN '{W}/fundo_ids.parquet' i USING (id_fundo)
-                JOIN '{W}/fundo_registro.parquet' f ON f.cnpj = i.cnpj WHERE f.gestor IS NOT NULL
-                UNION ALL SELECT cnpj, gestor, cnpj_gestor, 2 FROM '{W}/fundo_registro.parquet' WHERE gestor IS NOT NULL
+                JOIN {reg} f ON f.cnpj = i.cnpj
+                UNION ALL SELECT cnpj, gestor, cnpj_gestor, 2 FROM {reg}
                 {legacy}
-            ) GROUP BY cnpj
+            ) QUALIFY row_number() OVER (PARTITION BY cnpj ORDER BY p, gestor, cnpj_gestor NULLS LAST) = 1
         """)
     else:
         con.execute("CREATE OR REPLACE TEMP TABLE fundo_gestor (cnpj VARCHAR, gestor VARCHAR, cnpj_gestor VARCHAR)")
@@ -435,7 +470,7 @@ def build(con: duckdb.DuckDBPyConnection) -> None:
         ),
         ref AS (SELECT max(dt) AS dt FROM meses WHERE n >= 0.85 * (SELECT max(n) FROM meses)),
         pos AS (
-            SELECT r.cd_cvm, c.ticker, c.cnpj, any_value(c.fundo) AS fundo, sum(c.qt) AS qt, sum(c.vl) AS vl, c.dt
+            SELECT r.cd_cvm, c.ticker, c.cnpj, min(c.fundo) AS fundo, sum(c.qt) AS qt, sum(c.vl) AS vl, c.dt
             FROM cda c JOIN ref ON c.dt = ref.dt JOIN raiz r ON r.raiz = substr(c.ticker, 1, 4)
             WHERE regexp_matches(c.ticker, '{TICKER}') AND c.aplic <> 'Brazilian Depository Receipt - BDR'
             GROUP BY r.cd_cvm, c.ticker, c.cnpj, c.dt

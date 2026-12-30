@@ -56,6 +56,12 @@ def load(con: duckdb.DuckDBPyConnection) -> None:
                          (lambda c: _SIM.format(c=c))
     # Cada linha da fonte é um subcrédito; o contrato soma os subcréditos (linhas idênticas são
     # subcréditos de mesmo valor, não duplicatas: a frota financiada em parcelas iguais, por exemplo).
+    # Os atributos do contrato são os do maior subcrédito. O fim da ordem só desempata, por todas as colunas, para
+    # a escolha não depender da ordem de leitura e os atributos virem da mesma linha.
+    ordem = ("valor DESC NULLS LAST, projeto, produto, instrumento, uf, municipio, setor, subsetor, cnae, cnae_nome, "
+             "porte, natureza, agente, garantia, forma, modalidade, custo, situacao, cliente, desembolsado, juros, "
+             "carencia, amortizacao")
+    maior = lambda c: f"first({c} ORDER BY {ordem}) FILTER (WHERE {c} IS NOT NULL) AS {c}"
     con.execute(f"""
         CREATE OR REPLACE TABLE bndes_operacao AS
         WITH s AS (
@@ -75,17 +81,19 @@ def load(con: duckdb.DuckDBPyConnection) -> None:
                    {txt('tipo_de_garantia')} AS garantia, {txt('situacao_do_contrato')} AS situacao
             FROM {_csv('operacoes')}
         )
-        SELECT cnpj, substr(cnpj, 1, 8) AS raiz, contrato, min(dt) AS dt, any_value(cliente) AS cliente,
-               sum(valor) AS valor, sum(desembolsado) AS desembolsado, count(*) AS subcreditos,
-               arg_max(projeto, valor) AS projeto, any_value(uf) AS uf, any_value(municipio) AS municipio,
-               arg_max(produto, valor) AS produto, any_value(forma) AS forma, any_value(modalidade) AS modalidade,
-               arg_max(instrumento, valor) AS instrumento, bool_or(inovacao) AS inovacao,
+        SELECT cnpj, substr(cnpj, 1, 8) AS raiz, contrato, min(dt) AS dt, {maior('cliente')},
+               sum(valor ORDER BY valor) AS valor, sum(desembolsado ORDER BY desembolsado) AS desembolsado,
+               count(*) AS subcreditos,
+               {maior('projeto')}, {maior('uf')}, {maior('municipio')},
+               {maior('produto')}, {maior('forma')}, {maior('modalidade')},
+               {maior('instrumento')}, bool_or(inovacao) AS inovacao,
                string_agg(DISTINCT custo, ' / ' ORDER BY custo) AS custo,
-               sum(juros * valor) / nullif(sum(CASE WHEN juros IS NOT NULL THEN valor END), 0) AS juros,
+               sum(juros * valor ORDER BY juros, valor)
+                   / nullif(sum(CASE WHEN juros IS NOT NULL THEN valor END ORDER BY juros, valor), 0) AS juros,
                max(carencia) AS carencia, max(amortizacao) AS amortizacao,
-               any_value(setor) AS setor, any_value(subsetor) AS subsetor, any_value(cnae) AS cnae,
-               any_value(cnae_nome) AS cnae_nome, any_value(porte) AS porte, any_value(natureza) AS natureza,
-               any_value(agente) AS agente, arg_max(garantia, valor) AS garantia,
+               {maior('setor')}, {maior('subsetor')}, {maior('cnae')},
+               {maior('cnae_nome')}, {maior('porte')}, {maior('natureza')},
+               {maior('agente')}, {maior('garantia')},
                bool_or(situacao = 'ATIVO') AS ativo
         FROM s WHERE length(cnpj) = 14 AND dt IS NOT NULL
         GROUP BY cnpj, contrato
@@ -137,11 +145,16 @@ def export(con: duckdb.DuckDBPyConnection) -> dict:
         return {}
     cvm = ("LEFT JOIN (SELECT substr(regexp_replace(cnpj, '\\D', '', 'g'), 1, 8) AS r, min(cd_cvm) AS cd FROM empresa "
            "GROUP BY 1) e ON e.r = {key}") if has(con, "empresa") else "LEFT JOIN (SELECT NULL AS r, NULL AS cd) e ON false"
+    # nome, UF e porte do contrato mais recente (no empate, o maior); setor do maior contrato
+    do_ultimo = lambda c: (f"first(o.{c} ORDER BY o.dt DESC, o.valor DESC NULLS LAST, o.contrato, o.cnpj) "
+                           f"FILTER (WHERE o.{c} IS NOT NULL)")
     clientes = table(con, f"""
-        SELECT o.raiz, arg_max(o.cliente, o.dt) AS cliente, arg_max(o.uf, o.dt) AS uf,
-               arg_max(o.subsetor, o.valor) AS setor, arg_max(o.porte, o.dt) AS porte,
-               count(*) AS contratos, sum(o.valor) AS valor, sum(o.desembolsado) AS desembolsado,
-               min(o.dt) AS primeiro, max(o.dt) AS ultimo, bool_or(o.ativo) AS ativo, any_value(e.cd) AS cd
+        SELECT o.raiz, {do_ultimo('cliente')} AS cliente, {do_ultimo('uf')} AS uf,
+               first(o.subsetor ORDER BY o.valor DESC NULLS LAST, o.dt DESC, o.contrato, o.cnpj)
+                   FILTER (WHERE o.subsetor IS NOT NULL) AS setor, {do_ultimo('porte')} AS porte,
+               count(*) AS contratos, sum(o.valor ORDER BY o.valor, o.contrato, o.cnpj) AS valor,
+               sum(o.desembolsado ORDER BY o.desembolsado, o.contrato, o.cnpj) AS desembolsado,
+               min(o.dt) AS primeiro, max(o.dt) AS ultimo, bool_or(o.ativo) AS ativo, min(e.cd) AS cd
         FROM bndes_operacao o {cvm.format(key='o.raiz')}
         WHERE {EMPRESA}
         GROUP BY o.raiz ORDER BY sum(o.valor) DESC, o.raiz

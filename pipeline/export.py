@@ -49,6 +49,8 @@ def pack_count(total_bytes: int) -> int:
 STATEMENT_YEARS = 6       # exercícios "como reportado" no detalhe da companhia
 QUARTERS = 24             # trimestres padronizados no detalhe
 EVENTS_PER_COMPANY = 80
+# Documentos do mais recente para o mais antigo; no mesmo dia, pelo protocolo de entrega (o último primeiro).
+RECENTE = "dt_entrega DESC, protocolo DESC NULLS LAST, link DESC"
 
 _IPE_LINK = re.compile(r"numProtocolo=(\d+)&numSequencia=(\d+)&numVersao=(\d+)")
 
@@ -259,11 +261,14 @@ def export_packs(con) -> dict:
             SELECT cd_cvm, dt_fim, row_number() OVER (PARTITION BY cd_cvm ORDER BY dt_fim DESC) AS rn
             FROM fin_anual
         )
-        SELECT f.cd_cvm, f.stmt, f.cd_conta, f.ds_conta, f.dt_refer, f.vl
+        -- código usado em duas linhas da mesma demonstração (raro): as duas somam, com as duas descrições
+        SELECT f.cd_cvm, f.stmt, f.cd_conta, string_agg(DISTINCT f.ds_conta, ' + ' ORDER BY f.ds_conta) AS ds_conta,
+               f.dt_refer, sum(f.vl ORDER BY f.vl) AS vl
         FROM fin_raw f JOIN docs d ON d.cd_cvm = f.cd_cvm AND d.dt_fim = f.dt_refer
         WHERE f.doc = 'DFP' AND d.rn <= {STATEMENT_YEARS} AND f.stmt IN ('DRE', 'BPA', 'BPP', 'DFC')
           AND f.dt_fim = f.dt_refer
-        ORDER BY f.cd_cvm, f.dt_refer
+        GROUP BY f.cd_cvm, f.stmt, f.cd_conta, f.dt_refer
+        ORDER BY f.cd_cvm, f.dt_refer, f.stmt, f.cd_conta
     """)
     while batch := cur.fetchmany(200_000):
         for cd, stmt, conta, ds, ref, vl in batch:
@@ -304,9 +309,9 @@ def export_packs(con) -> dict:
     eventos = defaultdict(list)
     for row in con.execute(f"""
         SELECT cd_cvm, dt_entrega, classe, assunto, tags, link FROM (
-            SELECT *, row_number() OVER (PARTITION BY cd_cvm ORDER BY dt_entrega DESC) AS rn FROM evento
+            SELECT *, row_number() OVER (PARTITION BY cd_cvm ORDER BY {RECENTE}) AS rn FROM evento
             WHERE classe <> 'PART'
-        ) WHERE rn <= {EVENTS_PER_COMPANY} ORDER BY cd_cvm, dt_entrega DESC
+        ) WHERE rn <= {EVENTS_PER_COMPANY} ORDER BY cd_cvm, rn
     """).fetchall():
         eventos[row[0]].append([_clean(row[1]), row[2], (row[3] or "")[:220], row[4], ipe_link(row[5])])
     tickers = defaultdict(list)
@@ -318,7 +323,9 @@ def export_packs(con) -> dict:
     docs = defaultdict(dict)
     for cd, doc, ref, link in con.execute(f"""
         SELECT cd_cvm, doc, dt_refer, link FROM read_parquet('{config.WAREHOUSE}/cvm/fin/idx_*.parquet')
-        QUALIFY row_number() OVER (PARTITION BY cd_cvm, doc ORDER BY dt_refer DESC, versao DESC) = 1
+        -- duas entregas com a mesma versão (acontece): vale a recebida por último
+        QUALIFY row_number() OVER (PARTITION BY cd_cvm, doc ORDER BY dt_refer DESC, versao DESC,
+                                                                     dt_receb DESC NULLS LAST, id_doc DESC) = 1
     """).fetchall():
         docs[cd][doc.lower()] = [_clean(ref), link]
 
@@ -422,7 +429,8 @@ def _market_details(con) -> tuple[dict, dict]:
     last = con.execute("SELECT max(dt) FROM preco_mensal").fetchone()[0]
     series: dict[tuple[int, str], list] = defaultdict(list)
     for cd, suffix, d, px, tk, nf in con.execute("""
-        SELECT cd_cvm, substr(ticker, 5), dt, arg_max(preco, fundos), arg_max(ticker, fundos), max(fundos)
+        -- dois códigos da mesma classe no mês (troca de código): vale o que mais fundos carregam; no empate, o último em ordem alfabética
+        SELECT cd_cvm, substr(ticker, 5), dt, arg_max(preco, (fundos, ticker)), arg_max(ticker, (fundos, ticker)), max(fundos)
         FROM preco_mensal GROUP BY 1, 2, 3 ORDER BY 1, 2, 3
     """).fetchall():
         series[(cd, suffix)].append((d, px, tk, nf))
@@ -511,29 +519,30 @@ def _market_details(con) -> tuple[dict, dict]:
 
 
 def export_eventos(con) -> dict:
-    rows = con.execute("""
+    rows = con.execute(f"""
         SELECT e.dt_entrega, e.cd_cvm, e.classe, e.assunto, e.tags, e.link
         FROM evento e
         WHERE e.ma OR e.classe IN ('ACORDO')
-        ORDER BY e.dt_entrega DESC, e.cd_cvm
+        ORDER BY e.dt_entrega DESC, e.cd_cvm, {RECENTE}
     """).fetchall()
     data = {"cols": ["dt", "cd", "classe", "assunto", "tags", "link"],
             "rows": [[_clean(r[0]), r[1], r[2], (r[3] or "")[:240], r[4], ipe_link(r[5])] for r in rows]}
     # Emissores estrangeiros (BDR) e registros antigos têm documentos mas não entram no índice de companhias:
     # o nome vai junto para a página não mostrar só o código CVM.
     data["nomes"] = {str(cd): nome for cd, nome in con.execute("""
-        SELECT cd_cvm, arg_max(companhia, dt_entrega) FROM evento
+        SELECT cd_cvm, max({'dt': dt_entrega, 'protocolo': coalesce(protocolo, 0), 'nome': companhia}).nome FROM evento
         WHERE cd_cvm NOT IN (SELECT cd_cvm FROM empresa) AND (ma OR classe IN ('ACORDO', 'PART')) AND companhia IS NOT NULL
         GROUP BY 1 ORDER BY 1
     """).fetchall()}
     size = dump("eventos.json", data)
     log(f"export: eventos.json — {len(rows):,} eventos, {size / 1e6:.1f} MB")
 
-    part = con.execute("""
+    # Cinco anos até o último documento da base (e não até o dia em que o pipeline roda).
+    part = con.execute(f"""
         SELECT dt_entrega, cd_cvm, CASE WHEN list_contains(tags, 'compra_participacao') THEN 'C'
                                         WHEN list_contains(tags, 'venda_participacao') THEN 'V' END, assunto, link
-        FROM evento WHERE classe = 'PART' AND dt_entrega >= current_date - INTERVAL 5 YEAR
-        ORDER BY dt_entrega DESC
+        FROM evento WHERE classe = 'PART' AND dt_entrega >= (SELECT max(dt_entrega) FROM evento) - INTERVAL 5 YEAR
+        ORDER BY dt_entrega DESC, cd_cvm, {RECENTE}
     """).fetchall()
     data = {"cols": ["dt", "cd", "sentido", "assunto", "link"],
             "rows": [[_clean(r[0]), r[1], r[2], (r[3] or "")[:200], ipe_link(r[4])] for r in part]}
@@ -556,14 +565,14 @@ def export_fundos(con) -> dict:
                pct_invnr AS pct_ext, coalesce(pct_efpc, 0) + coalesce(pct_eapc, 0) + coalesce(pct_rpps, 0) AS pct_prev,
                coalesce(pct_fi, 0) + coalesce(pct_fii, 0) AS pct_fundos
         FROM fip
-        WHERE ativo OR dt >= current_date - INTERVAL 3 YEAR
-        ORDER BY pl DESC NULLS LAST
+        WHERE ativo OR dt >= (SELECT max(dt) FROM fip) - INTERVAL 3 YEAR
+        ORDER BY pl DESC NULLS LAST, cnpj
     """, decimals={c: 1 for c in ("pct_pf", "pct_pj", "pct_fin", "pct_ext", "pct_prev", "pct_fundos")})
     gestoras = table(con, """
         SELECT id, nome, cnpj, fundos, fundos_historico AS fundos_hist, pl, capital_comprometido AS comp,
                capital_integralizado AS integ, capital_a_chamar AS chamar, year(desde) AS desde,
                tipo_predominante AS tipo
-        FROM gestora WHERE fundos > 0 ORDER BY pl DESC NULLS LAST
+        FROM gestora WHERE fundos > 0 ORDER BY pl DESC NULLS LAST, id
     """)
     hist = table(con, """
         SELECT h.ano, f.tipo, count(*) AS fundos, sum(h.pl) AS pl,

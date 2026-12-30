@@ -61,6 +61,21 @@ def _warehouse():
     return con
 
 
+def test_resumo_das_entregas_em_copias():
+    con = _warehouse()
+    assert auditoria.copias_resumo(con) is None                     # base gerada antes de existir a conferência
+    con.execute("CREATE TABLE fin_copias (cd_cvm INTEGER, doc VARCHAR, dt_refer DATE, consol VARCHAR, copias INTEGER, demonstracoes VARCHAR)")
+    con.execute("CREATE TABLE fin_copia (cd_cvm INTEGER, doc VARCHAR, dt_refer DATE, cd_conta VARCHAR, como VARCHAR)")
+    assert auditoria.copias_resumo(con) == {"entregas": 0, "contas": 0, "com_evidencia": 0, "sem_confirmacao": 0}
+    # uma entrega com as duas visões em cópias conta uma vez
+    con.execute("""INSERT INTO fin_copias VALUES (1, 'DFP', DATE '2025-12-31', 'con', 2, 'BPA'), (1, 'DFP', DATE '2025-12-31', 'ind', 2, 'BPA'),
+                                                 (3, 'ITR', DATE '2026-03-31', 'con', 3, 'DRE')""")
+    con.execute("""INSERT INTO fin_copia VALUES (1, 'DFP', DATE '2025-12-31', '1.01', 'soma'), (1, 'DFP', DATE '2025-12-31', '1.02', 'comparativo'),
+        (1, 'DFP', DATE '2025-12-31', '2.03', 'outra'), (3, 'ITR', DATE '2026-03-31', '3.01', 'maioria'),
+        (3, 'ITR', DATE '2026-03-31', '3.02', 'preenchida'), (3, 'ITR', DATE '2026-03-31', '3.03', 'indefinida')""")
+    assert auditoria.copias_resumo(con) == {"entregas": 2, "contas": 6, "com_evidencia": 3, "sem_confirmacao": 3}
+
+
 def test_cada_conferencia_tem_o_seu_veredito():
     con = _warehouse()
     auditoria.build(con)

@@ -30,10 +30,10 @@ eventos, pares) e cada gestora tem a sua (fundos, operações no CADE, investida
 Tudo exporta para Excel.
 
 Os números das companhias listadas passam por conferências automáticas antes de aparecer: escala e
-período de cada entrega, quantidade de ações entre duas fontes oficiais, lucro por ação contra o lucro
-do período, demonstrações em dia, e a cotação da B3 contra o preço que os fundos informam à CVM. O que
-a conferência corrige ou não consegue fechar fica marcado na ficha da companhia e reunido em "Fontes
-e método".
+período de cada entrega, demonstração que a base da CVM traz em cópias, quantidade de ações entre duas
+fontes oficiais, lucro por ação contra o lucro do período, demonstrações em dia, e a cotação da B3
+contra o preço que os fundos informam à CVM. O que a conferência corrige ou não consegue fechar fica
+marcado na ficha da companhia e reunido em "Fontes e método".
 
 A cotação de cada ação é o fechamento oficial do último pregão da B3 (arquivo de cotações históricas
 do mercado à vista), com média de 90 dias ponderada pelo volume, giro médio diário e faixa de 52
@@ -50,6 +50,7 @@ make setup          # ambiente Python (uv) com duckdb, requests e pytest
 make dados          # fetch + load + build + export: baixa tudo e grava app/data
 make serve          # http://127.0.0.1:8765
 make teste
+make reproduz       # gera duas vezes em pastas de trabalho e confere que os arquivos saem iguais
 ```
 
 Ou etapa por etapa, e só para o que interessa:
@@ -84,7 +85,19 @@ fontes públicas ─► data/raw ─► data/warehouse (Parquet + DuckDB) ─►
 
 Variáveis de ambiente: `RVZ_RAW`, `RVZ_WAREHOUSE`, `RVZ_APP_DATA` e `RVZ_DB` mudam os caminhos;
 `RVZ_USER_AGENT` muda a identificação nas requisições; `RVZ_CADE_EDICAO` aponta a edição dos dados
-abertos do CADE quando ela muda; `RVZ_RFB_CONNECTIONS` limita as conexões à Receita.
+abertos do CADE quando ela muda; `RVZ_RFB_CONNECTIONS` limita as conexões à Receita; `RVZ_THREADS`
+limita as linhas de execução do DuckDB (máquina com pouca memória).
+
+### A mesma entrada dá sempre a mesma saída
+
+Os mesmos arquivos em `data/raw` dão os mesmos arquivos em `app/data`, byte a byte; muda só a hora da
+geração em `meta.json`. Para isso todo desempate tem critério escrito, toda lista termina numa chave
+única e as janelas de data contam a partir das datas da própria base, não do dia em que se roda.
+
+`make reproduz` confere: roda `build` e `export` duas vezes em pastas de trabalho, com 1 e com 3
+linhas de execução, e compara tudo. Com várias linhas o DuckDB entrega as linhas em ordem diferente a
+cada vez, então escolha sem critério aparece como arquivo diferente. `python -m pipeline.reproduz
+--carga` refaz também a carga a partir de `data/raw` (demora: inclui o cadastro da Receita).
 
 ## Fontes
 
@@ -112,6 +125,36 @@ Em rede restrita, o pipeline precisa alcançar só estes endereços: `dados.cvm.
 `arquivos.receitafederal.gov.br`, `sei.cade.gov.br`, `cdn.cade.gov.br`, `dadosabertos.bndes.gov.br`,
 `apisidra.ibge.gov.br`, `api.bcb.gov.br`, `brasilapi.com.br` e `bvmf.bmfbovespa.com.br` (cotações da
 B3).
+
+## Onde as fontes enganam, e o que o terminal faz
+
+- **Entregas em cópias.** A base aberta da CVM traz algumas entregas, quase todas de companhias
+  recém-registradas, com cada conta de uma demonstração repetida duas, três ou quatro vezes (97
+  entregas de 64 companhias em dezembro de 2026). Somadas, as linhas contam investimento, dividendos
+  e despesas em dobro. O terminal fica com um valor por conta (`pipeline/copias.py`). Quando as cópias
+  divergem, decide nesta ordem: só um valor fecha as somas da própria demonstração; a entrega seguinte
+  repete o período como comparativo; outra demonstração da mesma entrega confirma. Sem nenhuma das
+  três, fica o valor da maioria das cópias, ou a cópia preenchida contra a em branco, e a conta sai
+  sinalizada como aposta; com duas versões inteiras e nada que decida, fica uma versão coerente e o
+  aviso de conferir no documento. Medido decidindo sem o comparativo e conferindo com ele onde existe:
+  soma, 16 contas de 16; maioria, 27 de 27; cópia preenchida, 6 de 6; escolha sem critério, 19 de 65.
+  São poucas entregas, e as contas de uma entrega acertam ou erram juntas: por isso só soma,
+  comparativo e outra demonstração contam como confirmação.
+- **Fluxo de caixa nos dois métodos.** Quando a entrega traz o direto e o indireto, vale o indireto.
+- **Documentos do mesmo dia com o mesmo assunto.** Sai só o que é repetição: a linha repetida do mesmo
+  protocolo e a versão anterior de um documento reapresentado. Dois documentos diferentes com o mesmo
+  assunto (duas declarações de participação, o acordo e o aditivo) ficam os dois.
+- **Segmento de listagem e diretor de RI.** O formulário cadastral guarda as linhas antigas ao lado das
+  atuais. Vale a linha em vigor com início mais recente; nome e e-mail do diretor saem da mesma linha,
+  de quem está no cargo. O segmento é o que a companhia declara à CVM.
+- **Códigos de negociação.** Bônus de subscrição não entram. Código terminado em 11 é unit, salvo quando
+  o formulário cadastral diz que é ação preferencial.
+- **Gestora de fundo em cogestão.** O cadastro de fundos da CVM tem uma linha por gestora. O terminal
+  atribui o fundo a uma só: registro em funcionamento, o mais recente, gestora pessoa jurídica e, na
+  cogestão, a que tem mais fundos no cadastro.
+- **Formulários do ano.** A janela dos formulários de referência e cadastral são os três últimos anos
+  com arquivo baixado, não os três últimos do calendário: na virada do ano, antes de a CVM publicar o
+  arquivo novo, nada some.
 
 ## O que não tem, e por quê
 

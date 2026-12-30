@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import os
 import sys
 import time
 
@@ -30,6 +31,11 @@ def connect() -> duckdb.DuckDBPyConnection:
     con.execute("SET memory_limit='10GB'")
     con.execute(f"SET temp_directory='{config.WAREHOUSE / 'tmp'}'")
     con.execute("SET preserve_insertion_order=false")
+    # RVZ_THREADS limita as linhas de execução (máquina com pouca memória). O resultado não pode depender disso:
+    # todo desempate tem critério escrito, e gerar a base com números diferentes de linhas é como se confere.
+    threads = os.environ.get("RVZ_THREADS", "")
+    if threads.isdigit() and int(threads) > 0:
+        con.execute(f"SET threads = {int(threads)}")
     return con
 
 

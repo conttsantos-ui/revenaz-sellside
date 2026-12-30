@@ -14,6 +14,28 @@ from . import config
 from .cvm import csv
 from .util import fetch, log, to_utf8, unzip
 
+
+def registro(path, *, com_gestor: bool = False) -> str:
+    """
+    Subconsulta que lê o registro de fundos com uma linha por fundo.
+
+    O registro da CVM traz uma linha por gestor quando há cogestão, e o registro antigo ao lado do novo quando o
+    mesmo CNPJ foi registrado de novo. Vale o registro em funcionamento, de data mais recente, com gestor pessoa
+    jurídica; na cogestão, a gestora de mais fundos no registro. O fim da ordem só desempata: a escolha não pode
+    depender da ordem em que as linhas são lidas. ``com_gestor`` descarta antes as linhas sem gestor.
+    """
+    filtro = "WHERE gestor IS NOT NULL" if com_gestor else ""
+    return f"""(
+        SELECT * EXCLUDE (porte_gestor) FROM (
+            SELECT *, count(*) OVER (PARTITION BY coalesce(cnpj_gestor, gestor)) AS porte_gestor
+            FROM '{path}' {filtro})
+        QUALIFY row_number() OVER (PARTITION BY cnpj ORDER BY
+            (coalesce(situacao, '') NOT ILIKE '%cancel%') DESC, dt_registro DESC NULLS LAST,
+            (gestor IS NOT NULL) DESC, (coalesce(tipo_gestor, '') <> 'PF') DESC, porte_gestor DESC,
+            gestor, cnpj_gestor NULLS LAST, nome NULLS LAST, admin NULLS LAST, cnpj_admin NULLS LAST,
+            dt_pl DESC NULLS LAST, pl DESC NULLS LAST) = 1
+    )"""
+
 RAW = config.RAW / "cvm_fundos"
 OUT = config.WAREHOUSE / "cvm"
 
@@ -66,15 +88,15 @@ def load(con: duckdb.DuckDBPyConnection) -> None:
         con.execute(f"""
             COPY (
                 SELECT regexp_replace(cnpj_fundo, '\\D', '', 'g') AS cnpj,
-                       any_value(trim(DENOM_SOCIAL)) AS nome,
+                       min(trim(DENOM_SOCIAL)) AS nome,
                        TRY_CAST(DT_COMPTC AS DATE) AS dt,
                        max({num('VL_PATRIM_LIQ')}) AS pl,
                        max({num('VL_CAP_COMPROM')}) AS capital_comprometido,
                        max({num('VL_CAP_SUBSCR')}) AS capital_subscrito,
                        max({num('VL_CAP_INTEGR')}) AS capital_integralizado,
                        max({num('NR_TOTAL_COTST_SUBSCR')}) AS cotistas,
-                       any_value(nullif(trim(PUBLICO_ALVO), '')) AS publico_alvo,
-                       any_value(ENTID_INVEST) = 'S' AS entidade_investimento,
+                       min(nullif(trim(PUBLICO_ALVO), '')) AS publico_alvo,
+                       max(ENTID_INVEST) = 'S' AS entidade_investimento,
                        {pct}
                 FROM ({' UNION ALL BY NAME '.join(parts)})
                 WHERE TRY_CAST(DT_COMPTC AS DATE) IS NOT NULL
@@ -139,7 +161,10 @@ def load(con: duckdb.DuckDBPyConnection) -> None:
                        nullif(regexp_replace(CPF_CNPJ_GESTOR, '\\D', '', 'g'), '') AS cnpj_gestor,
                        nullif(trim(GESTOR), '') AS gestor
                 FROM {csv(utf)}
-                QUALIFY row_number() OVER (PARTITION BY CNPJ_FUNDO ORDER BY DT_REG DESC NULLS LAST) = 1
+                -- o registro mais recente; o resto da ordem só desempata, para a escolha não depender da leitura
+                QUALIFY row_number() OVER (PARTITION BY CNPJ_FUNDO ORDER BY DT_REG DESC NULLS LAST,
+                    DT_CANCEL DESC NULLS FIRST, DT_PATRIM_LIQ DESC NULLS LAST, VL_PATRIM_LIQ DESC NULLS LAST,
+                    GESTOR, CPF_CNPJ_GESTOR, ADMIN, CNPJ_ADMIN, DENOM_SOCIAL, TP_FUNDO, SIT, CLASSE) = 1
             ) TO '{OUT / "fundo_cad_legado.parquet"}' (FORMAT parquet, COMPRESSION zstd)
         """)
     log("cvm_fundos: cadastro de fundos carregado")

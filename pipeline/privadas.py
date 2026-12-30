@@ -40,6 +40,10 @@ CAPITAL_MAXIMO = 100e9
 ESTATAIS = (2011, 2038)     # empresa pública e sociedade de economia mista
 PORTE_DEMAIS = 5
 SOCIOS_POR_EMPRESA = 12
+# Ordem do quadro societário: pessoas jurídicas, depois sócios estrangeiros, do mais antigo para o mais novo. O fim
+# da lista só desempata, para a mesma base dar sempre o mesmo arquivo.
+ORDEM_SOCIOS = ("(tipo = 1) DESC, (tipo = 3) DESC, dt_entrada, nome, qualificacao NULLS LAST, raiz_socio NULLS LAST, "
+                "pais NULLS LAST, fundo NULLS LAST")
 NOME_MINIMO = 6            # letras para aceitar o vínculo de uma parte do CADE citada sem a forma societária
 CAPITAL_DOMINANTE = 50e6   # capital que desempata razões sociais repetidas (ver _partes_cade)
 SHARDS = 128
@@ -187,7 +191,8 @@ def _partes_cade(con: duckdb.DuckDBPyConnection, emp: str) -> None:
         return
     limpo = "trim(regexp_replace(upper(strip_accents(nome)), '[^A-Z0-9]+', ' ', 'g'))"
     cvm = (f"""SELECT {chave_sql('razao_social')} AS chave,
-                      arg_max(substr(regexp_replace(cnpj, '\\D', '', 'g'), 1, 8), coalesce(dt_registro, DATE '1900-01-01')) AS raiz
+                      arg_max(substr(regexp_replace(cnpj, '\\D', '', 'g'), 1, 8),
+                              (coalesce(dt_registro, DATE '1900-01-01'), cd_cvm)) AS raiz
                FROM empresa WHERE cnpj IS NOT NULL AND razao_social IS NOT NULL GROUP BY 1"""
            if has(con, "empresa") else "SELECT NULL::VARCHAR AS chave, NULL::VARCHAR AS raiz WHERE false")
     con.execute(f"""
@@ -199,7 +204,7 @@ def _partes_cade(con: duckdb.DuckDBPyConnection, emp: str) -> None:
             SELECT e.cnpj_basico AS raiz, {chave_sql('e.razao_social')} AS chave, coalesce(e.capital, 0) AS capital
             FROM {emp} e JOIN matriz m USING (cnpj_basico) WHERE e.natureza IN {_in(SOCIEDADES)}
         ), por_chave AS (
-            SELECT chave, count(*) AS n, arg_max(raiz, capital) AS raiz, max(capital) AS maior,
+            SELECT chave, count(*) AS n, arg_max(raiz, (capital, raiz)) AS raiz, max(capital) AS maior,
                    coalesce((list(capital ORDER BY capital DESC))[2], 0) AS segunda
             FROM ativas WHERE chave IN (SELECT chave FROM nomes) GROUP BY 1
         ), receita AS (
@@ -251,7 +256,7 @@ def export(con: duckdb.DuckDBPyConnection) -> dict:
                municipio AS m, coalesce(year(dt_inicio), 0) AS ano, filiais AS fil, ufs,
                CASE WHEN lucro_real IS NOT NULL THEN 1 ELSE 0 END AS lr, coalesce(controle, '') AS ct,
                coalesce(round(bndes), 0) AS bn, coalesce(cd_cvm, 0) AS cd, {especial} AS esp, socios AS ns, cade AS ac
-        FROM privada ORDER BY capital DESC NULLS LAST, razao
+        FROM privada ORDER BY capital DESC NULLS LAST, razao, raiz
     """)
     m_col = idx["cols"].index("m")
     for row in idx["rows"]:
@@ -265,14 +270,14 @@ def export(con: duckdb.DuckDBPyConnection) -> dict:
 
     # Detalhe por empresa (CNPJ da matriz, atividades secundárias, quadro societário), em fatias pela raiz.
     shards: list[dict] = [{} for _ in range(SHARDS)]
-    for raiz, cnpj, secundarios in con.execute("SELECT raiz, cnpj, cnae_secundarios FROM privada").fetchall():
+    for raiz, cnpj, secundarios in con.execute("SELECT raiz, cnpj, cnae_secundarios FROM privada ORDER BY raiz").fetchall():
         sec = [int(x) for x in (secundarios or "").split(",") if x.strip().isdigit()][:12]
         shards[shard(raiz, SHARDS)][raiz] = {"c": cnpj, "s": sec, "q": []}
     socios = con.execute(f"""
         SELECT raiz, nome, tipo, raiz_socio, qualificacao, strftime(dt_entrada, '%Y-%m'), pais, fundo
         FROM privada_socio
-        QUALIFY row_number() OVER (PARTITION BY raiz ORDER BY (tipo = 1) DESC, (tipo = 3) DESC, dt_entrada, nome) <= {SOCIOS_POR_EMPRESA}
-        ORDER BY raiz, (tipo = 1) DESC, (tipo = 3) DESC, dt_entrada, nome
+        QUALIFY row_number() OVER (PARTITION BY raiz ORDER BY {ORDEM_SOCIOS}) <= {SOCIOS_POR_EMPRESA}
+        ORDER BY raiz, {ORDEM_SOCIOS}
     """).fetchall()
     for raiz, nome, tipo, raiz_socio, qualif, entrada, pais, fundo in socios:
         shards[shard(raiz, SHARDS)][raiz]["q"].append(
@@ -282,8 +287,14 @@ def export(con: duckdb.DuckDBPyConnection) -> dict:
     # Vínculo inverso: em que empresas do universo cada pessoa jurídica aparece como sócia.
     inv: dict[str, list] = {}
     for raiz_socio, nome, raizes in con.execute("""
-        SELECT raiz_socio, any_value(nome), list(DISTINCT raiz ORDER BY raiz)
-        FROM privada_socio WHERE tipo = 1 AND raiz_socio IS NOT NULL GROUP BY 1 ORDER BY 1
+        -- o nome da sócia é o mais frequente entre os registros; no empate, o primeiro em ordem alfabética
+        WITH s AS (SELECT raiz_socio, nome, raiz FROM privada_socio WHERE tipo = 1 AND raiz_socio IS NOT NULL),
+        nome AS (
+            SELECT raiz_socio, nome FROM (SELECT raiz_socio, nome, count(*) AS n FROM s GROUP BY 1, 2)
+            QUALIFY row_number() OVER (PARTITION BY raiz_socio ORDER BY n DESC, nome) = 1
+        )
+        SELECT s.raiz_socio, min(n.nome), list(DISTINCT s.raiz ORDER BY s.raiz)
+        FROM s JOIN nome n USING (raiz_socio) GROUP BY 1 ORDER BY 1
     """).fetchall():
         inv[raiz_socio] = [nome, raizes]
     inv_size = dump("privadas/inv.json", inv, by_key=True)

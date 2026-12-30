@@ -7,6 +7,12 @@ do campo "assunto" preenchido pela própria companhia.
 Os marcadores são heurísticos (expressões regulares sobre o assunto). Servem para
 filtrar o fluxo de notícias; não substituem a leitura do documento, cujo link
 original acompanha cada linha.
+
+Cada entrega tem um protocolo próprio, e o índice traz uma linha por protocolo (às vezes repetida). Uma
+reapresentação é outra entrega, com versão maior. Sai da tabela só o que é repetição: a linha repetida do
+mesmo protocolo e a versão anterior de um documento reapresentado no mesmo dia, com o mesmo assunto. Dois
+documentos diferentes entregues no mesmo dia com o mesmo assunto (duas declarações de participação, o acordo
+e o seu aditivo, o comunicado em português e em inglês) ficam os dois.
 """
 from __future__ import annotations
 
@@ -60,6 +66,13 @@ ASSUNTO = ("nullif(trim(regexp_replace(regexp_replace(regexp_replace(regexp_repl
            "'&amp;?apos;?', chr(39), 'g'), '&amp;?', '&', 'g'), '\\s+', ' ', 'g')), '')")
 
 
+# O link de cada documento leva o número do protocolo de entrega e a versão.
+PROTOCOLO = "TRY_CAST(regexp_extract(link, 'numProtocolo=([0-9]+)', 1) AS BIGINT)"
+VERSAO = "coalesce(TRY_CAST(regexp_extract(link, 'numVersao=([0-9]+)', 1) AS INTEGER), TRY_CAST(versao AS INTEGER), 0)"
+# Mesmo documento, para efeito de reapresentação: companhia, classe, dia da entrega, assunto e espécie.
+MESMO = "cd_cvm, classe, dt_entrega, assunto, coalesce(especie, '')"
+
+
 def build(con: duckdb.DuckDBPyConnection) -> None:
     def case(tag: str, rx: str) -> str:
         neg = f" AND NOT regexp_matches(txt, '{NOT_TAGS[tag]}')" if tag in NOT_TAGS else ""
@@ -70,7 +83,8 @@ def build(con: duckdb.DuckDBPyConnection) -> None:
     con.execute(f"""
         CREATE OR REPLACE TABLE evento AS
         WITH base AS (
-            SELECT cd_cvm, companhia, dt_entrega, dt_referencia, categoria, tipo, especie, {ASSUNTO} AS assunto, link, versao,
+            SELECT cd_cvm, companhia, dt_entrega, dt_referencia, categoria, tipo, especie, {ASSUNTO} AS assunto, link,
+                   {PROTOCOLO} AS protocolo, {VERSAO} AS versao,
                    CASE
                        WHEN categoria = 'Fato Relevante' THEN 'FR'
                        WHEN tipo LIKE 'Aquisição/Alienação de Participação Acionária%' THEN 'PART'
@@ -87,18 +101,32 @@ def build(con: duckdb.DuckDBPyConnection) -> None:
             SELECT * EXCLUDE (txt),
                    list_filter([{tag_cases}], lambda x: x IS NOT NULL) AS tags_txt
             FROM base WHERE classe IS NOT NULL
+        ),
+        unico AS (
+            -- a mesma entrega repetida no índice: uma linha por documento
+            SELECT * FROM tagged
+            QUALIFY row_number() OVER (PARTITION BY link ORDER BY classe, categoria, tipo, especie, assunto,
+                                                               dt_entrega, dt_referencia, cd_cvm, companhia) = 1
+        ),
+        versoes AS (
+            SELECT *, max(versao) OVER (PARTITION BY {MESMO}) AS versao_topo,
+                   row_number() OVER (PARTITION BY {MESMO}, versao ORDER BY protocolo, link) AS ordem_na_versao
+            FROM unico
+        ),
+        marcado AS (
+            SELECT *, max(ordem_na_versao) OVER (PARTITION BY {MESMO}) AS repetidas FROM versoes
         )
-        SELECT cd_cvm, companhia, dt_entrega, dt_referencia, classe, categoria, tipo, especie, assunto, link,
+        SELECT cd_cvm, companhia, dt_entrega, dt_referencia, classe, categoria, tipo, especie, assunto, link, protocolo,
                -- a classe do documento também diz o tema
                list_distinct(tags_txt
                    || CASE classe WHEN 'OPA' THEN ['opa'] WHEN 'PART' THEN ['participacao'] ELSE [] END
                    || CASE WHEN classe = 'PART' AND especie ILIKE '%Aquisição%' THEN ['compra_participacao']
                            WHEN classe = 'PART' AND especie ILIKE '%Alienação%' THEN ['venda_participacao']
                            ELSE [] END) AS tags
-        FROM tagged
-        -- reapresentações do mesmo documento: fica a última versão
-        QUALIFY row_number() OVER (
-            PARTITION BY cd_cvm, classe, dt_entrega, assunto, coalesce(especie, '') ORDER BY versao DESC) = 1
+        FROM marcado
+        -- Reapresentação no mesmo dia: fica a última versão. Vale quando o grupo é uma fila de versões (uma de
+        -- cada); com duas entregas na mesma versão há mais de um documento, e ficam todos.
+        WHERE repetidas > 1 OR versao = versao_topo
     """)
     con.execute(f"""
         ALTER TABLE evento ADD COLUMN ma BOOLEAN;

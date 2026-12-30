@@ -7,6 +7,8 @@ Saída (tabelas DuckDB):
 - ``fin_anual``    um registro por companhia e exercício (DFP)
 - ``fin_tri``      um registro por companhia e trimestre isolado (ITR + 4º tri derivado)
 - ``fin_ltm``      últimos doze meses de cada companhia
+- ``fin_copias``   entregas que a base da CVM traz em mais de uma cópia (``pipeline/copias.py``)
+- ``fin_copia``    contas em que as cópias divergem: os valores que vieram e o que ficou
 
 Regras principais
 -----------------
@@ -31,7 +33,7 @@ from pathlib import Path
 
 import duckdb
 
-from . import config, escala
+from . import config, copias, escala
 from .util import log
 
 FIN_GLOB = str(config.WAREHOUSE / "cvm" / "fin")
@@ -170,20 +172,162 @@ def scale_fixes(con: duckdb.DuckDBPyConnection) -> int:
     return sum(1 for r in rows if r[4])
 
 
+DEM = ("cd_cvm", "doc", "consol", "stmt", "dt_refer", "dt_ini", "dt_fim")   # uma demonstração de uma entrega
+
+# A carga divide por mil tudo o que a entrega declara em reais. Duas correções na leitura: a entrega que declarou a
+# escala errada volta ao lugar (fin_escala), e o lucro por ação, que é sempre em reais por ação, volta ao que veio.
+ESCALA = """CASE WHEN {f}.stmt = 'DRE' AND {f}.cd_conta LIKE '3.99%' THEN (CASE WHEN {x}.unidade THEN 1000 ELSE 1 END)
+                 ELSE power(1000, coalesce({x}.expoente, 0)) END"""
+
+
+def _seguinte(con: duckdb.DuckDBPyConnection, comparativo: Path | str) -> dict[tuple, dict[str, tuple]]:
+    """O que as entregas seguintes repetem como comparativo das demonstrações em cópias (tabela ``dem_copias``).
+
+    Por demonstração e conta, ``(valor, descrição)`` da entrega seguinte mais próxima que traz a conta com um valor
+    só: se ela própria veio em cópias que divergem naquela conta, vale a entrega depois dela. Na escala da entrega
+    que traz o comparativo.
+    """
+    dem = ", ".join("d." + c for c in DEM)
+    seguinte: dict[tuple, dict[str, tuple]] = defaultdict(dict)
+    for *chave, conta, vl, ds_norm in con.execute(f"""
+        WITH c AS (
+            SELECT c.cd_cvm, c.doc, c.consol, c.stmt, c.dt_refer, c.dt_ini, c.dt_fim, c.cd_conta,
+                   c.vl * {ESCALA.format(f="c", x="x")} AS vl, lower(strip_accents(c.ds_conta)) AS ds_norm
+            FROM '{comparativo}' c LEFT JOIN fin_escala x USING (cd_cvm, doc, dt_refer)),
+        clara AS (
+            SELECT {dem}, c.doc AS doc_seguinte, c.dt_refer AS dt_seguinte, c.cd_conta, min(c.vl) AS vl, min(c.ds_norm) AS ds_norm
+            FROM dem_copias d JOIN c ON c.cd_cvm = d.cd_cvm AND c.consol = d.consol AND c.stmt = d.stmt
+                 AND c.dt_ini IS NOT DISTINCT FROM d.dt_ini AND c.dt_fim = d.dt_fim AND c.dt_refer > d.dt_refer
+            GROUP BY {dem}, c.doc, c.dt_refer, c.cd_conta HAVING count(DISTINCT c.vl) = 1)
+        SELECT {", ".join(DEM)}, cd_conta, vl, ds_norm FROM clara
+        QUALIFY row_number() OVER (PARTITION BY {", ".join(DEM)}, cd_conta ORDER BY dt_seguinte, doc_seguinte) = 1
+    """).fetchall():
+        seguinte[tuple(chave)][conta] = (vl, ds_norm)
+    return seguinte
+
+
+def sem_copias(con: duckdb.DuckDBPyConnection, lidas: str, comparativo: Path | str | None = None) -> None:
+    """``all_fin``: as contas de ``lidas`` com cada conta valendo uma vez (ver ``pipeline/copias.py``).
+
+    A demonstração que veio em cópias é reconhecida pela conta que a abre (ativo total, passivo total, receita…),
+    que aparece uma vez por cópia. Só essas demonstrações passam pela escolha; as outras seguem como vieram, e nelas
+    um código repetido são duas linhas de verdade (descrições diferentes, e o total da conta de cima soma as duas).
+    ``comparativo``: o Parquet com os comparativos das entregas seguintes (``cvm.load_comparatives``), se houver.
+    """
+    dem = ", ".join(DEM)
+    mesma = " AND ".join(f"d.{c} IS NOT DISTINCT FROM f.{c}" for c in DEM)
+    entrega = " AND ".join(f"d.{c} = f.{c}" for c in ("cd_cvm", "doc", "consol", "dt_refer"))
+    raiz = ", ".join(f"'{c}'" for c in copias.RAIZ)
+    con.execute(f"CREATE OR REPLACE TEMP TABLE all_fin AS {lidas}")
+    con.execute(f"""
+        CREATE OR REPLACE TEMP TABLE dem_copias AS
+        SELECT {dem}, count(*) AS copias FROM all_fin WHERE cd_conta IN ({raiz}) GROUP BY ALL HAVING count(*) > 1
+    """)
+    con.execute("""
+        CREATE OR REPLACE TABLE fin_copia (
+            cd_cvm INTEGER, doc VARCHAR, consol VARCHAR, stmt VARCHAR, dt_refer DATE, dt_ini DATE, dt_fim DATE,
+            cd_conta VARCHAR, ds_conta VARCHAR, copias INTEGER, como VARCHAR, vl DOUBLE, candidatos DOUBLE[])
+    """)
+    con.execute(f"CREATE OR REPLACE TEMP TABLE linhas_copias AS SELECT f.*, d.copias FROM all_fin f JOIN dem_copias d ON {mesma}")
+    grupos: dict[tuple, dict[str, list]] = defaultdict(lambda: defaultdict(list))
+    n_copias: dict[tuple, int] = {}
+    for *chave, n, conta, ds, vl, fixa, ds_norm in con.execute(
+            f"SELECT {dem}, copias, cd_conta, ds_conta, vl, fixed, ds_norm FROM linhas_copias").fetchall():
+        grupos[tuple(chave)][conta].append((vl, ds, fixa, ds_norm))
+        n_copias[tuple(chave)] = n
+    # modelo do plano de contas de cada entrega (pela conta 3.01), para os subtotais de cada demonstração
+    modelos = {tuple(k): copias.modelo(ds) for *k, ds in con.execute(f"""
+        SELECT f.cd_cvm, f.doc, f.consol, f.dt_refer, list(DISTINCT f.ds_norm) FROM all_fin f
+        WHERE f.stmt = 'DRE' AND f.cd_conta = '3.01' AND EXISTS (SELECT 1 FROM dem_copias d WHERE {entrega})
+        GROUP BY ALL
+    """).fetchall()}
+    con.execute(f"DELETE FROM all_fin f WHERE EXISTS (SELECT 1 FROM dem_copias d WHERE {mesma})")
+
+    seguinte = _seguinte(con, comparativo) if comparativo and Path(comparativo).exists() and grupos else {}
+
+    def escolhe(chave: tuple, outra: dict | None = None) -> dict:
+        contas = grupos[chave]
+        # comparativo igual a zero só vale de evidência se a linha é a mesma: conta fixa do plano, ou mesma descrição
+        vale = {c: v for c, (v, ds) in seguinte.get(chave, {}).items()
+                if c in contas and (v != 0 or any(l[2] for l in contas[c]) or ds in {l[3] for l in contas[c]})}
+        return copias.resolve(chave[3], n_copias[chave], {c: [l[0] for l in linhas] for c, linhas in contas.items()},
+                              tpl=modelos.get((chave[0], chave[1], chave[2], chave[4]), "geral"),
+                              comparativo=vale, outra=outra)
+
+    ordem = sorted(grupos, key=lambda k: tuple((v is not None, v) for v in k))
+    escolhas = {chave: escolhe(chave) for chave in ordem}
+
+    # Contas que duas demonstrações da mesma entrega repetem (copias.PAR): onde uma está confirmada e a outra não,
+    # a confirmada entra como evidência. A demonstração par pode ter vindo uma vez só: aí o valor está em all_fin.
+    def conta_par(chave: tuple) -> str | None:
+        return copias.ancora(chave[3], {c: min((l[3] or "") for l in linhas) for c, linhas in grupos[chave].items()})
+
+    firme: dict[tuple, float] = {}
+    for chave in ordem:
+        a = conta_par(chave)
+        if a and escolhas[chave][a].como in copias.CONFIRMADA and escolhas[chave][a].valor:
+            firme[chave] = escolhas[chave][a].valor
+    simples: dict[tuple, dict[str, list]] = defaultdict(lambda: defaultdict(list))
+    for *chave, conta, ds_norm, vl in con.execute(f"""
+        SELECT {", ".join("f." + c for c in DEM)}, f.cd_conta, f.ds_norm, f.vl FROM all_fin f
+        WHERE ((f.stmt = 'BPA' AND f.cd_conta = '1') OR (f.stmt = 'BPP' AND f.cd_conta = '2')
+               OR (f.stmt = 'DRE' AND length(f.cd_conta) = 4) OR (f.stmt = 'DVA' AND length(f.cd_conta) = 7))
+          AND EXISTS (SELECT 1 FROM dem_copias d WHERE {entrega})
+    """).fetchall():
+        simples[tuple(chave)][conta].append((ds_norm or "", vl))
+    for chave, contas in simples.items():
+        a = copias.ancora(chave[3], {c: linhas[0][0] for c, linhas in contas.items()})
+        if a and len(contas[a]) == 1 and contas[a][0][1]:
+            firme[chave] = contas[a][0][1]
+    for chave in ordem:
+        a, par = conta_par(chave), copias.PAR.get(chave[3])
+        outra = (*chave[:3], par, *chave[4:])
+        if a and outra in firme and escolhas[chave][a].como not in copias.CONFIRMADA:
+            escolhas[chave] = escolhe(chave, {a: firme[outra]})
+
+    divergentes = []
+    for chave in ordem:
+        for conta in sorted(grupos[chave]):
+            e, linhas = escolhas[chave][conta], grupos[chave][conta]
+            if e.como != "iguais":
+                # a descrição acompanha o valor que ficou; se a conta saiu, a primeira em ordem alfabética
+                ds = min((l[1] or "") for l in linhas if e.valor is None or l[0] == e.valor)
+                divergentes.append((*chave, conta, ds, n_copias[chave], e.como, e.valor, list(e.candidatos)))
+    if divergentes:
+        con.executemany("INSERT INTO fin_copia VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", divergentes)
+    # De volta a all_fin, uma linha por conta: o valor igual em todas as cópias, ou o escolhido (fin_copia);
+    # a conta que saiu (valor nulo em fin_copia) não volta.
+    mesma_conta = " AND ".join(f"k.{c} IS NOT DISTINCT FROM l.{c}" for c in (*DEM, "cd_conta"))
+    con.execute(f"""
+        INSERT INTO all_fin ({dem}, cd_conta, ds_conta, vl, fixed, ds_norm)
+        SELECT {dem}, cd_conta, ds_conta, vl, fixed, lower(strip_accents(ds_conta)) FROM (
+            SELECT {", ".join("l." + c for c in DEM)}, l.cd_conta,
+                   min(coalesce(l.ds_conta, '')) FILTER (WHERE k.como IS NULL OR l.vl = k.vl) AS ds_conta,
+                   coalesce(max(k.vl), min(l.vl)) AS vl, bool_or(l.fixed) AS fixed
+            FROM linhas_copias l LEFT JOIN fin_copia k ON {mesma_conta}
+            WHERE k.como IS NULL OR k.vl IS NOT NULL
+            GROUP BY {", ".join("l." + c for c in DEM)}, l.cd_conta)
+    """)
+    con.execute("""
+        CREATE OR REPLACE TABLE fin_copias AS
+        SELECT cd_cvm, doc, dt_refer, consol, max(copias) AS copias, count(*) AS demonstracoes
+        FROM dem_copias GROUP BY ALL
+    """)
+    n = con.execute("SELECT count(DISTINCT (cd_cvm, doc, dt_refer)) FROM fin_copias").fetchone()[0]
+    por = dict(con.execute("SELECT como, count(*) FROM fin_copia GROUP BY 1").fetchall())
+    log(f"fin: {n:,} entregas vieram em cópias; {sum(por.values()):,} contas com valores diferentes entre as cópias"
+        + "".join(f", {por[k]:,} {texto}" for k, texto in copias.COMO.items() if por.get(k)))
+
+
 def build(con: duckdb.DuckDBPyConnection) -> None:
     fixed = scale_fixes(con)
     log(f"fin: lendo contas reportadas ({fixed} entregas com a escala corrigida)")
-    # A carga divide por mil tudo o que a entrega declara em reais. Duas correções aqui: a entrega que declarou a
-    # escala errada volta ao lugar (fin_escala), e o lucro por ação, que é sempre em reais por ação, volta ao que veio.
-    con.execute(f"""
-        CREATE OR REPLACE TEMP TABLE all_fin AS
+    sem_copias(con, f"""
         SELECT f.cd_cvm, f.doc, f.consol, f.stmt, f.dt_refer, f.dt_ini, f.dt_fim, f.cd_conta, f.ds_conta,
-               f.vl * CASE WHEN f.stmt = 'DRE' AND f.cd_conta LIKE '3.99%' THEN (CASE WHEN x.unidade THEN 1000 ELSE 1 END)
-                           ELSE power(1000, coalesce(x.expoente, 0)) END AS vl,
-               f.fixed, lower(strip_accents(f.ds_conta)) AS ds_norm
+               f.vl * {ESCALA.format(f="f", x="x")} AS vl, f.fixed, lower(strip_accents(f.ds_conta)) AS ds_norm
         FROM read_parquet(['{FIN_GLOB}/dfp_*.parquet', '{FIN_GLOB}/itr_*.parquet']) f
         LEFT JOIN fin_escala x USING (cd_cvm, doc, dt_refer)
-    """)
+    """, Path(FIN_GLOB) / "comparativo.parquet")
 
     # Visão preferida por documento: consolidado se a companhia apresentou ativo consolidado.
     con.execute("""
@@ -196,11 +340,10 @@ def build(con: duckdb.DuckDBPyConnection) -> None:
     con.execute("""
         CREATE OR REPLACE TEMP TABLE modelo AS
         SELECT cd_cvm, doc, dt_refer, consol,
-               any_value(CASE
-                   WHEN ds_norm LIKE 'receitas d_ intermediacao financeira%' THEN 'banco'
-                   WHEN ds_norm LIKE 'receitas das operacoes%'
-                     OR ds_norm LIKE 'receitas das atividades segurador%' THEN 'seguradora'
-                   ELSE 'geral' END) AS tpl
+               CASE WHEN bool_or(ds_norm LIKE 'receitas d_ intermediacao financeira%') THEN 'banco'
+                    WHEN bool_or(ds_norm LIKE 'receitas das operacoes%'
+                                 OR ds_norm LIKE 'receitas das atividades segurador%') THEN 'seguradora'
+                    ELSE 'geral' END AS tpl
         FROM all_fin WHERE stmt = 'DRE' AND cd_conta = '3.01'
         GROUP BY ALL
     """)
@@ -216,7 +359,7 @@ def build(con: duckdb.DuckDBPyConnection) -> None:
     log("fin: padronizando fluxos e estoques")
     con.execute(f"""
         CREATE OR REPLACE TEMP TABLE fluxo AS
-        SELECT cd_cvm, doc, dt_refer, consol, any_value(tpl) AS tpl, dt_ini, max(dt_fim) AS dt_fim,
+        SELECT cd_cvm, doc, dt_refer, consol, min(tpl) AS tpl, dt_ini, max(dt_fim) AS dt_fim,
                {_flow_sql()}
         FROM fin_raw
         WHERE stmt IN ('DRE', 'DFC', 'DVA') AND dt_ini IS NOT NULL
@@ -288,7 +431,7 @@ def build(con: duckdb.DuckDBPyConnection) -> None:
     """)
     con.execute(f"""
         CREATE OR REPLACE TEMP TABLE estoque AS
-        SELECT cd_cvm, doc, dt_refer, consol, any_value(tpl) AS tpl, {_stock_sql()}
+        SELECT cd_cvm, doc, dt_refer, consol, min(tpl) AS tpl, {_stock_sql()}
         FROM fin_raw
         WHERE stmt IN ('BPA', 'BPP')
         GROUP BY cd_cvm, doc, dt_refer, consol

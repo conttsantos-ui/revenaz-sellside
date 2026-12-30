@@ -43,14 +43,15 @@ def build(con: duckdb.DuckDBPyConnection) -> None:
     recente = "coalesce(dt_registro, DATE '1900-01-01')"
     vazio = "SELECT NULL::VARCHAR AS {0}, NULL::{2} AS {1} WHERE false"
     # Companhias abertas: pela raiz do CNPJ e pela razão social; com mais de um registro, vale o mais recente.
-    cvm_raiz = (f"SELECT {raiz} AS raiz, arg_max(cd_cvm, {recente}) AS cd_cvm FROM empresa WHERE cnpj IS NOT NULL GROUP BY 1"
+    # (no empate da data, o registro de código maior: a escolha não pode depender da ordem de leitura)
+    cvm_raiz = (f"SELECT {raiz} AS raiz, arg_max(cd_cvm, ({recente}, cd_cvm)) AS cd_cvm FROM empresa WHERE cnpj IS NOT NULL GROUP BY 1"
                 if has(con, "empresa") else vazio.format("raiz", "cd_cvm", "INTEGER"))
-    cvm_nome = (f"SELECT {chave_sql('razao_social')} AS chave, arg_max(cd_cvm, {recente}) AS cd_cvm "
+    cvm_nome = (f"SELECT {chave_sql('razao_social')} AS chave, arg_max(cd_cvm, ({recente}, cd_cvm)) AS cd_cvm "
                 f"FROM empresa WHERE razao_social IS NOT NULL GROUP BY 1"
                 if has(con, "empresa") else vazio.format("chave", "cd_cvm", "INTEGER"))
     # Fundos: só o nome que leva a uma única gestora.
     gid = "coalesce(cnpj_gestor, 'nome:' || gestor_norm)"
-    fip = (f"SELECT {chave_fip_sql('nome')} AS chave, any_value({gid}) AS gid FROM fip WHERE gestor IS NOT NULL "
+    fip = (f"SELECT {chave_fip_sql('nome')} AS chave, min({gid}) AS gid FROM fip WHERE gestor IS NOT NULL "
            f"GROUP BY 1 HAVING count(DISTINCT {gid}) = 1"
            if has(con, "fip") else vazio.format("chave", "gid", "VARCHAR"))
     parte_raiz = "parte_raiz" if has(con, "parte_raiz") else "(SELECT NULL::VARCHAR AS nome, NULL::VARCHAR AS raiz WHERE false)"
