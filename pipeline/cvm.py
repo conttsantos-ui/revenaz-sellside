@@ -15,6 +15,7 @@ escala para R$ mil.
 """
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import duckdb
@@ -355,6 +356,28 @@ FCA_TABLES = {
 }
 
 
+def _numbered(path: Path) -> Path:
+    """Cópia do CSV com o número de cada linha de dados na primeira coluna (``linha``, a partir de 1).
+
+    A ordem das linhas no arquivo é informação: no formulário de referência é ela que diz qual gravação de uma
+    seção veio por último (``pipeline/fre.py``), e a leitura em paralelo não a preserva. Gravada como coluna, ela
+    deixa de depender de como o arquivo é lido.
+    """
+    dest = path.with_name(path.stem + ".linhas.csv")
+    if dest.exists() and dest.stat().st_mtime >= path.stat().st_mtime:
+        return dest
+    tmp = dest.with_name(dest.name + ".part")
+    with open(path, "rb") as src, open(tmp, "wb") as out:
+        out.write(b"linha;" + src.readline())
+        n = 0
+        for line in src:
+            if line.strip():
+                n += 1
+                out.write(b"%d;" % n + line)
+    os.replace(tmp, dest)
+    return dest
+
+
 def _load_forms(con: duckdb.DuckDBPyConnection, doc: str, tables: dict[str, str]) -> None:
     OUT.mkdir(parents=True, exist_ok=True)
     # Os últimos exercícios com arquivo baixado. A janela segue os dados e não o calendário: na virada do ano o
@@ -371,7 +394,8 @@ def _load_forms(con: duckdb.DuckDBPyConnection, doc: str, tables: dict[str, str]
             folder = _extract(zip_path.name, lambda n, name=name: n == name)
             path = folder / name
             if path.exists() and path.stat().st_size > 100:
-                parts.append(f"SELECT *, {year} AS ano_arquivo FROM {csv(path)}")
+                parts.append(f"SELECT * REPLACE (CAST(linha AS BIGINT) AS linha), {year} AS ano_arquivo "
+                             f"FROM {csv(_numbered(path))}")
         if not parts:
             continue
         dest = OUT / f"{table}.parquet"

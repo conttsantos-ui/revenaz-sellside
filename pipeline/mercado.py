@@ -374,7 +374,8 @@ def build(con: duckdb.DuckDBPyConnection) -> None:
     price_aplic = ", ".join("'" + a + "'" for a in PRICE_APLIC)
     con.execute(f"""
         CREATE OR REPLACE TEMP TABLE cda_tk AS
-        SELECT ticker, max({{'dt': dt, 'tipo': tipo}}).tipo AS tipo, max(dt) AS dt, count(DISTINCT cnpj) AS fundos, sum(vl) AS vl
+        SELECT ticker, max({{'dt': dt, 'tipo': tipo}}).tipo AS tipo, max(dt) AS dt, count(DISTINCT cnpj) AS fundos,
+               sum(vl ORDER BY vl) AS vl
         FROM cda
         WHERE dt >= (SELECT max(dt) FROM cda) - INTERVAL 100 DAY
           AND regexp_matches(ticker, '{TICKER}') AND aplic IN ({price_aplic})
@@ -470,7 +471,8 @@ def build(con: duckdb.DuckDBPyConnection) -> None:
         ),
         ref AS (SELECT max(dt) AS dt FROM meses WHERE n >= 0.85 * (SELECT max(n) FROM meses)),
         pos AS (
-            SELECT r.cd_cvm, c.ticker, c.cnpj, min(c.fundo) AS fundo, sum(c.qt) AS qt, sum(c.vl) AS vl, c.dt
+            SELECT r.cd_cvm, c.ticker, c.cnpj, min(c.fundo) AS fundo, sum(c.qt ORDER BY c.qt) AS qt,
+                   sum(c.vl ORDER BY c.vl) AS vl, c.dt
             FROM cda c JOIN ref ON c.dt = ref.dt JOIN raiz r ON r.raiz = substr(c.ticker, 1, 4)
             WHERE regexp_matches(c.ticker, '{TICKER}') AND c.aplic <> 'Brazilian Depository Receipt - BDR'
             GROUP BY r.cd_cvm, c.ticker, c.cnpj, c.dt

@@ -12,7 +12,7 @@ import { dealsTable } from '../deals.js';
 const SUBS = [['resumo', 'Resumo'], ['demonstracoes', 'Demonstrações'], ['acionistas', 'Acionistas'], ['administracao', 'Administração'],
   ['grupo', 'Grupo'], ['eventos', 'Eventos'], ['pares', 'Pares'], ['conferencias', 'Conferências']];
 const AUD_LABEL = { acoes: 'Quantidade de ações', lpa: 'Lucro por ação', lucro: 'Lucro dos controladores', ebitda: 'EBITDA', escala: 'Escala e período das entregas',
-  copias: 'Cópias da entrega', balanco: 'Balanço fecha', resultado: 'Resultado soma', prazo: 'Demonstrações em dia', cotacao: 'Cotação' };
+  copias: 'Cópias da entrega', formulario: 'Formulário de referência', balanco: 'Balanço fecha', resultado: 'Resultado soma', prazo: 'Demonstrações em dia', cotacao: 'Cotação' };
 const MNA = new Set(['aquisicao', 'alienacao', 'fusao', 'controle', 'opa', 'fechamento', 'parceria', 'cade', 'participacao', 'compra_participacao', 'venda_participacao']);
 export const isMna = (classe, tags) => classe === 'LAUDO' || classe === 'ACORDO' || classe === 'OPA' || classe === 'PART' || (tags || []).some((t) => MNA.has(t));
 

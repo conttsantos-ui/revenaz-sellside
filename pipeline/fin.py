@@ -34,6 +34,7 @@ from pathlib import Path
 import duckdb
 
 from . import config, copias, escala
+from .fre import ultima_gravacao
 from .util import log
 
 FIN_GLOB = str(config.WAREHOUSE / "cvm" / "fin")
@@ -68,7 +69,7 @@ def _flow_sql() -> str:
         max(vl) FILTER ({dre} AND cd_conta = '3.03') AS lucro_bruto,
         max(vl) FILTER ({dre} AND {g} AND cd_conta = '3.04.01') AS desp_vendas,
         max(vl) FILTER ({dre} AND {g} AND cd_conta = '3.04.02') AS desp_ga,
-        sum(vl) FILTER ({dre} AND {g} AND cd_conta IN ('3.04.03', '3.04.04', '3.04.05')) AS outras_op,
+        sum(vl ORDER BY vl) FILTER ({dre} AND {g} AND cd_conta IN ('3.04.03', '3.04.04', '3.04.05')) AS outras_op,
         max(vl) FILTER ({dre} AND {lvl3} AND ds_norm LIKE 'resultado d_ equivalencia patrimonial%') AS equivalencia,
         max(vl) FILTER ({dre} AND {lvl2} AND ds_norm LIKE 'resultado antes do resultado financeiro e dos tributos%') AS ebit,
         max(vl) FILTER ({dre} AND {lvl2} AND ds_norm = 'resultado financeiro') AS res_financeiro,
@@ -81,14 +82,14 @@ def _flow_sql() -> str:
         max(vl) FILTER ({dre} AND {lvl3} AND ds_norm LIKE 'atribuido a%socios da empresa controladora%') AS lucro_controlador,
         max(vl) FILTER ({dre} AND {lvl3} AND ds_norm LIKE 'atribuido a%socios nao controladores%') AS lucro_minoritarios,
         abs(max(vl) FILTER ({dva} AND {lvl3} AND ds_norm LIKE 'depreciacao, amortizacao e exaustao%')) AS da_dva,
-        sum(vl) FILTER ({dfc} AND cd_conta LIKE '6.01.01.%' AND vl > 0
+        sum(vl ORDER BY vl) FILTER ({dfc} AND cd_conta LIKE '6.01.01.%' AND vl > 0
             AND regexp_matches(ds_norm, '{_DA}') AND NOT regexp_matches(ds_norm, '{_NOT_DA}')) AS da_dfc,
         max(vl) FILTER ({dfc} AND cd_conta = '6.01') AS fco,
         max(vl) FILTER ({dfc} AND cd_conta = '6.02') AS fci,
         max(vl) FILTER ({dfc} AND cd_conta = '6.03') AS fcf,
-        -sum(vl) FILTER ({dfc} AND {g} AND cd_conta LIKE '6.02.%' AND {lvl3} AND vl < 0
+        -sum(vl ORDER BY vl) FILTER ({dfc} AND {g} AND cd_conta LIKE '6.02.%' AND {lvl3} AND vl < 0
             AND regexp_matches(ds_norm, '{_CAPEX}') AND NOT regexp_matches(ds_norm, '{_NOT_CAPEX}')) AS capex,
-        -sum(vl) FILTER ({dfc} AND cd_conta LIKE '6.03.%' AND {lvl3} AND vl < 0
+        -sum(vl ORDER BY vl) FILTER ({dfc} AND cd_conta LIKE '6.03.%' AND {lvl3} AND vl < 0
             AND regexp_matches(ds_norm, '{_DIVIDENDS}')) AS dividendos_pagos
     """
 
@@ -158,7 +159,8 @@ def scale_fixes(con: duckdb.DuckDBPyConnection) -> int:
                 SELECT CNPJ_Companhia AS cnpj, TRY_CAST(Valor_Capital AS DOUBLE) AS valor,
                        dense_rank() OVER (PARTITION BY CNPJ_Companhia
                                           ORDER BY Data_Referencia DESC, TRY_CAST(Versao AS INTEGER) DESC) AS r
-                FROM '{fre}' WHERE Tipo_Capital IN ('Capital Integralizado', 'Capital Emitido', 'Capital Subscrito'))
+                FROM {ultima_gravacao(fre, "ID_Capital_Social")}
+                WHERE Tipo_Capital IN ('Capital Integralizado', 'Capital Emitido', 'Capital Subscrito'))
             SELECT c.cd_cvm, median(k.valor)
             FROM k JOIN (SELECT DISTINCT cnpj, cd_cvm FROM '{Path(FIN_GLOB).parent / "cad.parquet"}') c USING (cnpj)
             WHERE k.r = 1 AND k.valor > 0 GROUP BY 1
@@ -535,8 +537,8 @@ def build(con: duckdb.DuckDBPyConnection) -> None:
     # O lucro dos controladores só entra se os quatro trimestres o informam (no individual, é o próprio lucro).
     parent = "coalesce(lucro_controlador, CASE WHEN consol = 'ind' THEN lucro_liquido END)"
     ltm_sum = ", ".join(
-        f"CASE WHEN count({parent}) = count(*) THEN sum({parent}) END AS {c}" if c == "lucro_controlador"
-        else f"sum({c}) AS {c}" for c in FLOW)
+        f"CASE WHEN count({parent}) = count(*) THEN sum({parent} ORDER BY dt_fim) END AS {c}" if c == "lucro_controlador"
+        else f"sum({c} ORDER BY dt_fim) AS {c}" for c in FLOW)
     con.execute("""
         CREATE OR REPLACE TEMP TABLE tri_flag AS
         SELECT cd_cvm, dt_fim, bool_or(passa) AS passa, bool_or(neutra) AS neutra

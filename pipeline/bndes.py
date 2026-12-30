@@ -157,10 +157,10 @@ def export(con: duckdb.DuckDBPyConnection) -> dict:
                min(o.dt) AS primeiro, max(o.dt) AS ultimo, bool_or(o.ativo) AS ativo, min(e.cd) AS cd
         FROM bndes_operacao o {cvm.format(key='o.raiz')}
         WHERE {EMPRESA}
-        GROUP BY o.raiz ORDER BY sum(o.valor) DESC, o.raiz
+        GROUP BY o.raiz ORDER BY valor DESC NULLS LAST, o.raiz
     """)
     anual = table(con, f"""
-        SELECT year(dt) AS ano, setor, count(*) AS contratos, sum(valor) AS valor
+        SELECT year(dt) AS ano, setor, count(*) AS contratos, sum(valor ORDER BY valor) AS valor
         FROM bndes_operacao WHERE {EMPRESA} GROUP BY 1, 2 ORDER BY 1, 2
     """)
     # Carteira da BNDESPAR: a posição do último ano publicado e desde quando cada nome está nela.
@@ -181,7 +181,8 @@ def export(con: duckdb.DuckDBPyConnection) -> dict:
     par_desemb = table(con, f"""
         SELECT d.ano, d.razao_social AS razao, d.cnpj, d.aberta, d.tipo, d.valor, d.objetivo, d.descricao, d.setor, e.cd
         FROM bndespar_desembolso d {cvm.format(key="substr(d.cnpj, 1, 8)")}
-        ORDER BY d.ano DESC, d.valor DESC NULLS LAST, d.cnpj, d.tipo, d.objetivo
+        ORDER BY d.ano DESC, d.valor DESC NULLS LAST, d.cnpj, d.tipo, d.objetivo, d.descricao, d.razao_social, d.setor,
+                 d.aberta, e.cd
     """)
     par_ano = con.execute("SELECT max(ano) FROM bndespar_participacao").fetchone()[0]
     size = dump("bndes.json", {"clientes": clientes, "anual": anual, "par": par, "par_fundos": par_fundos,
@@ -191,7 +192,7 @@ def export(con: duckdb.DuckDBPyConnection) -> dict:
     rows = con.execute(f"""
         SELECT raiz, dt, contrato, valor, desembolsado, projeto, produto, forma, custo, juros, carencia, amortizacao,
                ativo, agente, inovacao, cnpj
-        FROM bndes_operacao WHERE {EMPRESA} ORDER BY raiz, dt DESC, valor DESC
+        FROM bndes_operacao WHERE {EMPRESA} ORDER BY raiz, dt DESC, valor DESC NULLS LAST, contrato, cnpj
     """).fetchall()
     shards: list[dict] = [{} for _ in range(SHARDS)]
     for raiz, dt_, contrato, valor, desemb, projeto, produto, forma, custo, juros, carencia, amort, ativo, agente, inov, cnpj in rows:

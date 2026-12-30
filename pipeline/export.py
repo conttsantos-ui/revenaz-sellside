@@ -153,7 +153,7 @@ def export_empresas(con) -> dict:
                year(dt_registro) AS reg, year(dt_cancelamento) AS canc,
                {aud} AS aud
         FROM empresa
-        ORDER BY receita DESC NULLS LAST, nome
+        ORDER BY receita DESC NULLS LAST, nome, cd_cvm
     """.format(aud="(SELECT count(*) FROM auditoria a WHERE a.cd_cvm = empresa.cd_cvm AND a.nivel = 'atencao')"
                if has(con, "auditoria") else "NULL"), decimals={"ff": 1, "q_k": 6})
     priced = _add_quotes(con, data)
@@ -286,7 +286,7 @@ def export_packs(con) -> dict:
         SELECT cd_cvm, id, id_pai, nome, tipo_pessoa, cnpj, pct_on, pct_pn, pct_total, controlador, acordo,
                nacionalidade, dt_alteracao
         FROM empresa_acionista
-        ORDER BY cd_cvm, id_pai NULLS FIRST, pct_total DESC NULLS LAST
+        ORDER BY cd_cvm, id_pai NULLS FIRST, pct_total DESC NULLS LAST, id
     """).fetchall():
         cd, id_, pai, nome, tp, cnpj, on, pn, tot, ctrl, acordo, nac, alt = row
         acionistas[cd].append([id_, pai, nome, tp, cnpj, _clean(on, 2), _clean(pn, 2), _clean(tot, 2),
@@ -296,13 +296,14 @@ def export_packs(con) -> dict:
         SELECT cd_cvm, nome, orgao, cargo, coalesce(outro_cargo, complemento), dt_eleicao, mandato
         FROM empresa_admin
         ORDER BY cd_cvm, CASE WHEN orgao ILIKE '%Diretoria%' THEN 0 WHEN orgao ILIKE '%Conselho de Adm%' THEN 1 ELSE 2 END,
-                 cargo, nome
+                 cargo, nome, orgao, dt_eleicao DESC NULLS LAST, mandato, coalesce(outro_cargo, complemento)
     """).fetchall():
         admins[row[0]].append([row[1], row[2], row[3], row[4], _clean(row[5]), row[6]])
     part = defaultdict(list)
     for row in con.execute("""
         SELECT cd_cvm, nome, cnpj, pct, tipo, uf, pais, valor_contabil, cd_cvm_investida, atividade
-        FROM empresa_participacao ORDER BY cd_cvm, pct DESC NULLS LAST, nome
+        FROM empresa_participacao
+        ORDER BY cd_cvm, pct DESC NULLS LAST, nome, cnpj, tipo, uf, pais, valor_contabil, cd_cvm_investida, atividade
     """).fetchall():
         part[row[0]].append([row[1], row[2], _clean(row[3], 2), row[4], row[5], row[6], _clean(row[7]), row[8],
                              (row[9] or "")[:160] or None])
@@ -339,7 +340,8 @@ def export_packs(con) -> dict:
     checks: dict[int, list] = defaultdict(list)
     if has(con, "auditoria"):
         order = {k: i for i, k in enumerate(auditoria.ITEMS)}
-        for cd, item, nivel, texto in con.execute("SELECT cd_cvm, item, nivel, texto FROM auditoria").fetchall():
+        for cd, item, nivel, texto in con.execute(
+                "SELECT cd_cvm, item, nivel, texto FROM auditoria ORDER BY cd_cvm, item, nivel, texto").fetchall():
             checks[cd].append([item, nivel, texto])
         for items in checks.values():
             items.sort(key=lambda x: order.get(x[0], 99))
@@ -466,7 +468,8 @@ def _market_details(con) -> tuple[dict, dict]:
     balancos: dict[int, list] = defaultdict(list)
     if has(con, "b3_evento") and has(con, "acoes_balanco"):
         for cd, d, k in con.execute(
-                "SELECT cd_cvm, dt, exp(avg(ln(razao))) FROM b3_evento WHERE razao > 0 GROUP BY 1, 2 ORDER BY 1, 2").fetchall():
+                "SELECT cd_cvm, dt, exp(avg(ln(razao) ORDER BY razao)) FROM b3_evento WHERE razao > 0 "
+                "GROUP BY 1, 2 ORDER BY 1, 2").fetchall():
             marcados[cd].append((d, k))
         for cd, d, x in con.execute("SELECT cd_cvm, dt, total FROM acoes_balanco ORDER BY 1, 2").fetchall():
             balancos[cd].append((d, x))
@@ -575,9 +578,9 @@ def export_fundos(con) -> dict:
         FROM gestora WHERE fundos > 0 ORDER BY pl DESC NULLS LAST, id
     """)
     hist = table(con, """
-        SELECT h.ano, f.tipo, count(*) AS fundos, sum(h.pl) AS pl,
-               sum(h.capital_comprometido) FILTER (NOT ({suspeito})) AS comp,
-               sum(h.capital_integralizado) AS integ
+        SELECT h.ano, f.tipo, count(*) AS fundos, sum(h.pl ORDER BY h.pl) AS pl,
+               sum(h.capital_comprometido ORDER BY h.capital_comprometido) FILTER (NOT ({suspeito})) AS comp,
+               sum(h.capital_integralizado ORDER BY h.capital_integralizado) AS integ
         FROM fip_historico h JOIN fip f USING (cnpj)
         WHERE NOT f.pl_suspeito AND h.pl < 150e9
         GROUP BY 1, 2 ORDER BY 1, 2
@@ -598,21 +601,25 @@ def export_ofertas(con) -> dict:
         LEFT JOIN (SELECT cd_cvm, regexp_replace(cnpj, '\\D', '', 'g') AS c FROM empresa) e ON e.c = o.cnpj_emissor
         WHERE (classe = 'Ações' AND dt >= DATE '2004-01-01')
            OR (classe IN ('Debêntures', 'Notas comerciais') AND dt >= DATE '2019-01-01' AND valor >= 50e6)
-        ORDER BY dt DESC
+        -- do mesmo dia, a maior primeiro; o resto da ordem só desempata (séries iguais da mesma emissão existem)
+        ORDER BY dt DESC, valor DESC NULLS LAST, emissor, cnpj_emissor, classe, ativo, tipo_oferta, lider, inicial,
+                 rito, status, o.processo, e.cd_cvm
     """)
     ranking = table(con, """
-        SELECT year(dt) AS ano, classe, lider, count(*) AS ofertas, sum(valor) AS valor
-        FROM oferta
-        WHERE dt >= DATE '2019-01-01' AND lider IS NOT NULL AND valor IS NOT NULL AND classe <> 'Outros fundos'
-          AND coalesce(status, '') NOT IN ('Registro Caducado', 'Oferta Revogada', 'Requerimento Expirado')
-        GROUP BY 1, 2, 3
-        QUALIFY row_number() OVER (PARTITION BY year(dt), classe ORDER BY sum(valor) DESC, lider) <= 25
-        ORDER BY 1 DESC, 2, 5 DESC, 3
+        SELECT * FROM (
+            SELECT year(dt) AS ano, classe, lider, count(*) AS ofertas, sum(valor ORDER BY valor) AS valor
+            FROM oferta
+            WHERE dt >= DATE '2019-01-01' AND lider IS NOT NULL AND valor IS NOT NULL AND classe <> 'Outros fundos'
+              AND coalesce(status, '') NOT IN ('Registro Caducado', 'Oferta Revogada', 'Requerimento Expirado')
+            GROUP BY 1, 2, 3
+        )
+        QUALIFY row_number() OVER (PARTITION BY ano, classe ORDER BY valor DESC, lider) <= 25
+        ORDER BY ano DESC, classe, valor DESC, lider
     """)
     # Cotas de fundos abertos (registro automático da ICVM 555) não são emissões de mercado de capitais e
     # trazem valores de preenchimento (R$ 99.999.999.999.999,99): ficam fora do volume e do ranking.
     volume = table(con, """
-        SELECT year(dt) AS ano, classe, count(*) AS ofertas, sum(valor) AS valor
+        SELECT year(dt) AS ano, classe, count(*) AS ofertas, sum(valor ORDER BY valor) AS valor
         FROM oferta
         WHERE dt >= DATE '2010-01-01' AND classe <> 'Outros fundos'
           AND coalesce(status, '') NOT IN ('Registro Caducado', 'Oferta Revogada', 'Requerimento Expirado')
@@ -636,8 +643,9 @@ def run(con: duckdb.DuckDBPyConnection, only: list[str] | None = None) -> None:
     import importlib
 
     OUT.mkdir(parents=True, exist_ok=True)
-    # Uma linha de execução só: com várias, linhas empatadas numa ordenação (e escolhas como arg_max e any_value) mudam de
-    # uma rodada para outra, e a mesma base geraria arquivos diferentes. Assim, o que muda no arquivo mudou na base.
+    # Toda lista sai com a ordem escrita até o fim (o último critério só desempata) e toda soma de valores com as
+    # parcelas em ordem fixa: a mesma base dá os mesmos arquivos, venham as linhas na ordem que vierem. A linha de
+    # execução única é só uma segunda trava; quem confere é ``pipeline.reproduz``.
     con.execute("SET threads = 1")
     only = [name for name in (only or []) if name in SECTIONS or name in OPTIONAL] or None
     counts: dict = {}

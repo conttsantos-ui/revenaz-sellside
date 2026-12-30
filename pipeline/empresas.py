@@ -17,6 +17,7 @@ import duckdb
 
 from . import acoes as A
 from . import config
+from . import fre as fre_cvm
 from .util import log, norm_name
 
 W = config.WAREHOUSE / "cvm"
@@ -92,7 +93,7 @@ def share_counts(con: duckdb.DuckDBPyConnection, today: date | None = None) -> N
     if con.execute("SELECT count(*) FROM information_schema.tables WHERE table_name = 'b3_evento'").fetchone()[0]:
         marked = {cd for (cd,) in con.execute("SELECT DISTINCT cd_cvm FROM b3_evento").fetchall()}
         for cd, d, letras, razao in con.execute("""
-            SELECT cd_cvm, dt, string_agg(DISTINCT evento, ''), exp(avg(ln(razao)))
+            SELECT cd_cvm, dt, string_agg(DISTINCT evento, '' ORDER BY evento), exp(avg(ln(razao) ORDER BY razao))
             FROM b3_evento WHERE razao > 0 GROUP BY cd_cvm, dt ORDER BY cd_cvm, dt
         """).fetchall():
             if ("G" in letras and razao > 1) or ("B" in letras and razao < 1):
@@ -106,7 +107,7 @@ def share_counts(con: duckdb.DuckDBPyConnection, today: date | None = None) -> N
                    TRY_CAST(Quantidade_Total_Acoes AS DOUBLE) AS total,
                    dense_rank() OVER (PARTITION BY CNPJ_Companhia
                                       ORDER BY Data_Referencia DESC, TRY_CAST(Versao AS INTEGER) DESC) AS r
-            FROM '{W}/fre_capital.parquet')
+            FROM {fre_cvm.secao(W, "capital")})
         SELECT cnpj, tipo, dt, q_on, q_pn, total FROM k WHERE r = 1 AND total > 0
     """).fetchall():
         fre[cnpj].append((tipo, dt, q_on, q_pn, total))
@@ -256,14 +257,9 @@ def build(con: duckdb.DuckDBPyConnection) -> None:
     """)
 
     # ------------------------------------------------------------------ FRE mais recente
-    con.execute(f"""
-        CREATE OR REPLACE TEMP TABLE fre_doc AS
-        SELECT TRY_CAST(CD_CVM AS INTEGER) AS cd_cvm, ID_DOC AS id_doc,
-               TRY_CAST(DT_REFER AS DATE) AS dt_refer, TRY_CAST(DT_RECEB AS DATE) AS dt_receb, LINK_DOC AS link
-        FROM '{W}/fre_idx.parquet'
-        QUALIFY row_number() OVER (
-            PARTITION BY CD_CVM ORDER BY DT_REFER DESC, TRY_CAST(VERSAO AS INTEGER) DESC) = 1
-    """)
+    # O formulário em uso de cada companhia e, nas seções que a base traz gravadas mais de uma vez, só a última
+    # gravação (``pipeline/fre.py``).
+    fre_cvm.prepara(con, W)
     con.execute(f"""
         CREATE OR REPLACE TABLE empresa_acionista AS
         SELECT d.cd_cvm,
@@ -281,12 +277,13 @@ def build(con: duckdb.DuckDBPyConnection) -> None:
                a.Acionista_Controlador = 'S' AS controlador,
                a.Participante_Acordo_Acionistas = 'S' AS acordo,
                TRY_CAST(a.Data_Ultima_Alteracao AS DATE) AS dt_alteracao
-        FROM '{W}/fre_acionistas.parquet' a
+        FROM {fre_cvm.secao(W, "acionistas")} a
         JOIN fre_doc d ON d.id_doc = a.ID_Documento
     """)
     con.execute(f"""
         CREATE OR REPLACE TABLE empresa_admin AS
-        SELECT d.cd_cvm,
+        -- DISTINCT: a mesma pessoa, no mesmo cargo e com os mesmos dados, listada duas vezes aparece uma vez
+        SELECT DISTINCT d.cd_cvm,
                trim(m.Nome) AS nome,
                trim(m.Orgao_Administracao) AS orgao,
                trim(regexp_replace(m.Cargo_Eletivo_Ocupado, '^[0-9]+ - ', '')) AS cargo,
@@ -298,10 +295,13 @@ def build(con: duckdb.DuckDBPyConnection) -> None:
                m.Eleito_Controlador = 'S' AS eleito_controlador
         FROM '{W}/fre_administradores.parquet' m
         JOIN fre_doc d ON d.id_doc = m.ID_Documento
+        LEFT JOIN fre_admin_corte c ON c.cd_cvm = d.cd_cvm
+        WHERE c.linha IS NULL OR m.linha >= c.linha
     """)
     con.execute(f"""
         CREATE OR REPLACE TABLE empresa_participacao AS
-        SELECT d.cd_cvm,
+        -- DISTINCT: há formulário que lista a mesma sociedade, com os mesmos dados, mais de uma vez
+        SELECT DISTINCT d.cd_cvm,
                trim(p.Razao_Social) AS nome,
                nullif(regexp_replace(p.CNPJ, '\\D', '', 'g'), '') AS cnpj,
                nullif(trim(p.Tipo_Sociedade), '') AS tipo,
@@ -311,7 +311,7 @@ def build(con: duckdb.DuckDBPyConnection) -> None:
                TRY_CAST(p.Participacao_Emissor AS DOUBLE) AS pct,
                TRY_CAST(p.Valor_Contabil AS DOUBLE) AS valor_contabil,
                TRY_CAST(nullif(p.Codigo_CVM, '') AS INTEGER) AS cd_cvm_investida
-        FROM '{W}/fre_participacoes.parquet' p
+        FROM {fre_cvm.secao(W, "participacoes")} p
         JOIN fre_doc d ON d.id_doc = p.ID_Documento
     """)
     con.execute(f"""
@@ -320,7 +320,10 @@ def build(con: duckdb.DuckDBPyConnection) -> None:
                sum(coalesce(TRY_CAST(e.Quantidade_Norte AS DOUBLE), 0) + coalesce(TRY_CAST(e.Quantidade_Nordeste AS DOUBLE), 0)
                  + coalesce(TRY_CAST(e.Quantidade_Centro_Oeste AS DOUBLE), 0) + coalesce(TRY_CAST(e.Quantidade_Sudeste AS DOUBLE), 0)
                  + coalesce(TRY_CAST(e.Quantidade_Sul AS DOUBLE), 0) + coalesce(TRY_CAST(e.Quantidade_Exterior AS DOUBLE), 0)) AS empregados
-        FROM '{W}/fre_empregados.parquet' e JOIN fre_doc d ON d.id_doc = e.ID_Documento
+        FROM (SELECT * FROM '{W}/fre_empregados.parquet'
+              -- uma linha por posição (liderança, não liderança): se a seção vier gravada duas vezes, vale a última
+              QUALIFY row_number() OVER (PARTITION BY ID_Documento, Posicao ORDER BY ano_arquivo DESC, linha DESC) = 1) e
+        JOIN fre_doc d ON d.id_doc = e.ID_Documento
         GROUP BY d.cd_cvm
     """)
     con.execute(f"""
@@ -330,7 +333,8 @@ def build(con: duckdb.DuckDBPyConnection) -> None:
                TRY_CAST(f.Quantidade_Acionistas_PJ AS DOUBLE) AS acionistas_pj,
                TRY_CAST(f.Quantidade_Acionistas_Investidores_Institucionais AS DOUBLE) AS acionistas_inst
         FROM '{W}/fre_free_float.parquet' f JOIN fre_doc d ON d.id_doc = f.ID_Documento
-        QUALIFY row_number() OVER (PARTITION BY d.cd_cvm ORDER BY 1) = 1
+        -- a seção tem uma linha por formulário; se vier gravada duas vezes, vale a última
+        QUALIFY row_number() OVER (PARTITION BY d.cd_cvm ORDER BY f.ano_arquivo DESC, f.linha DESC) = 1
     """)
 
     # ------------------------------------------------------------------ ações em circulação
@@ -365,8 +369,8 @@ def build(con: duckdb.DuckDBPyConnection) -> None:
                    row_number() OVER (PARTITION BY cd_cvm ORDER BY dt_fim DESC) AS rn
             FROM fin_tri
         )
-        SELECT cd_cvm, sum(receita) AS receita_ltm_ant, sum(ebitda) AS ebitda_ltm_ant,
-               sum(lucro_liquido) AS lucro_ltm_ant
+        SELECT cd_cvm, sum(receita ORDER BY dt_fim) AS receita_ltm_ant, sum(ebitda ORDER BY dt_fim) AS ebitda_ltm_ant,
+               sum(lucro_liquido ORDER BY dt_fim) AS lucro_ltm_ant
         FROM r WHERE rn BETWEEN 5 AND 8
         GROUP BY cd_cvm
         HAVING count(*) = 4 AND date_diff('day', min(dt_fim), max(dt_fim)) BETWEEN 260 AND 285

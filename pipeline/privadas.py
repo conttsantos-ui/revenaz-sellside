@@ -91,7 +91,8 @@ def build(con: duckdb.DuckDBPyConnection) -> None:
         f"SELECT {raiz} AS raiz, min(cd_cvm) AS cd FROM empresa WHERE cnpj IS NOT NULL GROUP BY 1"
         if has(con, "empresa") else "SELECT NULL::VARCHAR AS raiz, NULL::INTEGER AS cd WHERE false"))
     con.execute("CREATE OR REPLACE TEMP TABLE raiz_bndes AS " + (
-        "SELECT raiz, sum(valor) AS valor FROM bndes_operacao WHERE natureza NOT LIKE 'ADMINISTRAÇÃO PÚBLICA%' GROUP BY 1"
+        "SELECT raiz, sum(valor ORDER BY valor) AS valor FROM bndes_operacao "
+        "WHERE natureza NOT LIKE 'ADMINISTRAÇÃO PÚBLICA%' GROUP BY 1"
         if has(con, "bndes_operacao") else "SELECT NULL::VARCHAR AS raiz, NULL::DOUBLE AS valor WHERE false"))
 
     con.execute(f"""
@@ -227,7 +228,8 @@ def _lookup(con, name: str) -> dict:
     if not path.exists():
         return {}
     return {str(int(k)) if str(k).isdigit() else str(k): v for k, v in
-            con.execute(f"SELECT codigo, descricao FROM '{path}' WHERE descricao IS NOT NULL").fetchall()}
+            con.execute(f"SELECT codigo, descricao FROM '{path}' WHERE descricao IS NOT NULL "
+                        "ORDER BY codigo, descricao").fetchall()}
 
 
 def _cnae_ref() -> tuple[list, dict]:

@@ -30,8 +30,9 @@ eventos, pares) e cada gestora tem a sua (fundos, operações no CADE, investida
 Tudo exporta para Excel.
 
 Os números das companhias listadas passam por conferências automáticas antes de aparecer: escala e
-período de cada entrega, demonstração que a base da CVM traz em cópias, quantidade de ações entre duas
-fontes oficiais, lucro por ação contra o lucro do período, demonstrações em dia, e a cotação da B3
+período de cada entrega, demonstração que a base da CVM traz em cópias, formulário de referência
+gravado mais de uma vez, quantidade de ações entre duas fontes oficiais, lucro por ação contra o
+lucro do período, demonstrações em dia, e a cotação da B3
 contra o preço que os fundos informam à CVM. O que a conferência corrige ou não consegue fechar fica
 marcado na ficha da companhia e reunido em "Fontes e método".
 
@@ -94,10 +95,14 @@ Os mesmos arquivos em `data/raw` dão os mesmos arquivos em `app/data`, byte a b
 geração em `meta.json`. Para isso todo desempate tem critério escrito, toda lista termina numa chave
 única e as janelas de data contam a partir das datas da própria base, não do dia em que se roda.
 
-`make reproduz` confere: roda `build` e `export` duas vezes em pastas de trabalho, com 1 e com 3
-linhas de execução, e compara tudo. Com várias linhas o DuckDB entrega as linhas em ordem diferente a
-cada vez, então escolha sem critério aparece como arquivo diferente. `python -m pipeline.reproduz
---carga` refaz também a carga a partir de `data/raw` (demora: inclui o cadastro da Receita).
+`make reproduz` confere: roda `build` e `export` duas vezes em pastas de trabalho e compara tudo. A
+segunda geração usa 3 linhas de execução em vez de 1 e recebe a carga embaralhada: as mesmas linhas,
+em outra ordem, em cada Parquet e em cada tabela que a carga grava no banco. Lista sem critério de
+desempate, soma em ponto flutuante que depende da ordem das parcelas e objeto montado na ordem em que
+as linhas chegam aparecem como arquivo diferente. `--semente N` troca o embaralhamento, e `python -m
+pipeline.reproduz --carga` refaz também a carga a partir de `data/raw` (demora: inclui o cadastro da
+Receita). Duas cargas dos mesmos arquivos dão as mesmas linhas, mas não na mesma ordem: por isso
+nada depois da carga pode depender da ordem, e é isso que o embaralhamento confere.
 
 ## Fontes
 
@@ -140,6 +145,17 @@ B3).
   soma, 16 contas de 16; maioria, 27 de 27; cópia preenchida, 6 de 6; escolha sem critério, 19 de 65.
   São poucas entregas, e as contas de uma entrega acertam ou erram juntas: por isso só soma,
   comparativo e outra demonstração contam como confirmação.
+- **Formulário de referência gravado mais de uma vez.** Quando o formulário é reenviado sem mudar de
+  número (no pedido de registro de uma companhia nova, por exemplo), a base aberta guarda todas as
+  gravações de cada seção no mesmo documento. Lidas juntas, davam acionistas diretos com 300% do
+  capital na Claro e 400% na J&F, controladas em triplicata e conselheiros que já saíram (16 dos 2.083
+  formulários de 2024 a 2026; dois em uso em dezembro de 2026). Vale a última gravação
+  (`pipeline/fre.py`). Nas seções que a CVM numera linha a linha, um salto na numeração separa as
+  gravações: dentro de uma, o maior salto medido é de 10; entre duas, o menor é de 555. A lista de
+  administradores não tem numeração: é cortada pela ordem do arquivo, só nesses documentos, e fica
+  sinalizada quando o ponto de corte não é certo. A mesma sociedade ou a mesma pessoa listada duas
+  vezes com dados idênticos aparece uma vez. A conferência "Formulário de referência" de cada
+  companhia diz o que foi cortado e acusa acionistas diretos somando mais de 100,5% do capital.
 - **Fluxo de caixa nos dois métodos.** Quando a entrega traz o direto e o indireto, vale o indireto.
 - **Documentos do mesmo dia com o mesmo assunto.** Sai só o que é repetição: a linha repetida do mesmo
   protocolo e a versão anterior de um documento reapresentado. Dois documentos diferentes com o mesmo

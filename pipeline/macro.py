@@ -324,7 +324,7 @@ def export(con: duckdb.DuckDBPyConnection) -> dict:
             serie["ult"] = ultimos[sid]
         series.append(serie)
     taxas = [{"nome": n, "valor": v, "em": str(d)} for n, v, d in
-             con.execute("SELECT nome, valor, em FROM macro_taxa").fetchall()]
+             con.execute("SELECT nome, valor, em FROM macro_taxa ORDER BY nome, em, valor").fetchall()]
     size = dump("macro.json", {"series": series, "taxas": taxas})
     log(f"export: macro.json — {len(series)} séries, {size / 1e3:.0f} KB")
     return {"macro": len(series)}

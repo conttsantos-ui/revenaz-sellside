@@ -15,18 +15,20 @@ def _warehouse():
         acoes_estado VARCHAR, acoes_fonte VARCHAR, acoes_total DOUBLE, acoes_tesouraria DOUBLE, dt_acoes DATE, acoes_alt DOUBLE,
         acoes_alt_dt DATE, acoes_fator DOUBLE, acoes_t0 DATE, lpa_motivo VARCHAR, lpa_erro DOUBLE, lpa_margem DOUBLE,
         lpa_media DOUBLE, lpa_de DOUBLE, lucro_c_fonte VARCHAR, minoritarios DOUBLE, patrimonio_liquido DOUBLE, tpl VARCHAR,
-        ebit DOUBLE, da DOUBLE, ativo_total DOUBLE, receita DOUBLE, base VARCHAR, dt_base DATE, visoes INTEGER)""")
+        ebit DOUBLE, da DOUBLE, ativo_total DOUBLE, receita DOUBLE, base VARCHAR, dt_base DATE, visoes INTEGER,
+        fre_dt DATE)""")
     row = dict(situacao="ATIVO", dt_cancelamento=None, acoes_estado="ok", acoes_fonte="FRE", acoes_total=1e6, acoes_tesouraria=0.0,
                dt_acoes=D(2026, 9, 30), acoes_alt=None, acoes_alt_dt=None, acoes_fator=None, acoes_t0=None, lpa_motivo="confere",
                lpa_erro=0.001, lpa_margem=0.002, lpa_media=None, lpa_de=None, lucro_c_fonte="informado", minoritarios=0.0,
                patrimonio_liquido=500.0, tpl="geral", ebit=50.0, da=10.0, ativo_total=1000.0, receita=400.0, base="LTM",
-               dt_base=D(2026, 9, 30), visoes=1)
+               dt_base=D(2026, 9, 30), visoes=1, fre_dt=D(2026, 12, 31))
     cos = [
         dict(row, cd_cvm=1, nome="LIMPA", tickers=["LIMP3"]),
         dict(row, cd_cvm=2, nome="TORTA", tickers=["TORT3"], acoes_estado="divergente", acoes_alt=1.2e6, acoes_alt_dt=D(2026, 3, 1),
              lpa_motivo="fator", lpa_media=1e5, lucro_c_fonte="falta", minoritarios=200.0, da=None, base="Exercício",
              dt_base=D(2025, 12, 31)),
-        dict(row, cd_cvm=3, nome="FECHADA", tickers=None, lpa_motivo=None, lucro_c_fonte="total"),
+        dict(row, cd_cvm=3, nome="FECHADA", tickers=None, lpa_motivo=None, lucro_c_fonte="total", fre_dt=None),
+        dict(row, cd_cvm=4, nome="REGRAVADA", tickers=None, lpa_motivo=None, lucro_c_fonte="total"),
     ]
     cols = list(cos[0])
     con.executemany(f"INSERT INTO empresa ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})", [[c[k] for k in cols] for c in cos])
@@ -56,6 +58,13 @@ def _warehouse():
     filing(2, "DFP", D(2025, 12, 31), 1000.0, 990.0, 19.0)          # balanço não fecha e o lucro não soma, na entrega mais recente
     filing(3, "DFP", D(2025, 12, 31), 1000.0, 1000.0, 14.0)
     filing(3, "ITR", D(2026, 9, 30), 1000.0, 1000.0, 14.0)
+    # formulário de referência: a 2 soma 300% nos acionistas diretos; a 4 veio com seções gravadas mais de uma vez
+    con.execute("CREATE TABLE empresa_acionista (cd_cvm INTEGER, id VARCHAR, id_pai VARCHAR, pct_total DOUBLE)")
+    con.execute("""INSERT INTO empresa_acionista VALUES (1, 'a', NULL, 60), (1, 'b', NULL, 40), (1, 'c', 'a', 100),
+                   (2, 'a', NULL, 100), (2, 'b', NULL, 100), (2, 'c', NULL, 100), (4, 'a', NULL, 100)""")
+    con.execute("""CREATE TABLE fre_gravacao (cd_cvm INTEGER, secao VARCHAR, gravacoes INTEGER, linhas INTEGER, usadas INTEGER,
+                                               seguro BOOLEAN)""")
+    con.execute("INSERT INTO fre_gravacao VALUES (4, 'acionistas', 3, 15, 5, true), (4, 'administradores', 3, 35, 11, true)")
     con.execute("CREATE TABLE cotacao (cd_cvm INTEGER, ticker VARCHAR, classe VARCHAR, preco DOUBLE, dt DATE, fundos INTEGER)")
     con.execute("INSERT INTO cotacao VALUES (1, 'LIMP3', 'ON', 10, DATE '2026-11-30', 40)")
     return con
@@ -92,6 +101,12 @@ def test_cada_conferencia_tem_o_seu_veredito():
     assert got[2, "balanco"][0] == "atencao" and got[2, "resultado"][0] == "atencao"
     assert got[2, "cotacao"][0] == "nota" and "Sem cotação" in got[2, "cotacao"][1]
     assert got[2, "prazo"][0] == "atencao"
+    # acionistas diretos acima de 100% do capital: a lista tem linha a mais
+    assert got[2, "formulario"][0] == "atencao" and "somam 300,0% do capital" in got[2, "formulario"][1]
+    # seções gravadas mais de uma vez: fica a última gravação, e a conferência diz quantas linhas ficaram
+    assert got[4, "formulario"][0] == "nota"
+    assert "acionistas 3 vezes (5 de 15 linhas ficam); administradores 3 vezes (11 de 35 linhas ficam)" in got[4, "formulario"][1]
+    assert (3, "formulario") not in got          # sem formulário na base, não há o que conferir
     # sem ações negociadas não há conferência de cotação; a escala corrigida vira nota
     assert (3, "cotacao") not in got and (3, "lpa") not in got
     assert got[3, "escala"][0] == "nota" and "DFP de 2024" in got[3, "escala"][1]
