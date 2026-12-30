@@ -113,12 +113,15 @@ const daysBetween = (a, b) => Math.round((Date.parse(b) - Date.parse(a)) / 864e5
 /**
  * Estatísticas do pregão de um código, do arquivo de cotações históricas da B3 (ver pipeline/b3.py, resumo):
  * média de 90 dias ponderada pelo volume, giro financeiro médio diário, faixa de 52 semanas e fechamento anterior.
- * Preços em R$ por ação, sem ajuste por proventos; giro em R$ por dia.
+ * Preços em R$ por ação, sem ajuste por proventos; giro em R$ por dia. `quebra` é o dia em que a B3 marcou um evento que
+ * muda a quantidade de ações (`evento`: G grupamento, B bonificação ou desdobramento) e de onde média e faixa passam a
+ * contar; `salto` e `saltoVar` são a última variação extrema entre dois fechamentos sem evento marcado.
  */
 function b3Stats(r) {
   return {
     media90: r[1], dias90: r[2], giro21: r[3], giro63: r[4], giro: r[4] ?? r[3], dias63: r[5], pregoes63: r[6],
     max52: r[7], min52: r[8], desde: r[9], quebra: r[10], prev: r[11], dtPrev: r[12], bdi: r[13],
+    evento: r[14] ?? null, salto: r[15] ?? null, saltoVar: r[16] ?? null,
   };
 }
 

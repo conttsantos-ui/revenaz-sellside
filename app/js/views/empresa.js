@@ -326,6 +326,8 @@ export async function mount(el, ctx, route) {
     });
   }
 
+  /** Evento que muda a quantidade de ações, como a B3 marca na especificação do papel. */
+  const EVENTO_B3 = { G: 'grupamento', B: 'bonificação ou desdobramento', BG: 'bonificação e grupamento' };
   /** Categorias especiais de negociação no arquivo da B3 (código BDI); o lote-padrão (02) não leva nota. */
   const SITUACAO_B3 = { '05': 'sancionada', '06': 'concordatária', '07': 'em recuperação extrajudicial', '08': 'em recuperação judicial',
     '09': 'em regime de administração especial temporária', '11': 'sob intervenção' };
@@ -363,17 +365,20 @@ export async function mount(el, ctx, route) {
         h('td', { class: 'num calc' }, F.ok(st.giro21) ? F.brl(st.giro21, false) : F.DASH),
         h('td', { class: 'num calc' }, F.ok(st.giro63) ? F.brl(st.giro63, false) : F.DASH),
         h('td', { class: 'num calc' }, st.pregoes63 ? `${st.dias63} de ${st.pregoes63}` : F.DASH)))));
-    // Notas por papel: faixa com menos de 52 semanas de dados, salto de preço e categoria especial de negociação.
+    // Notas por papel: faixa com menos de 52 semanas de dados, evento que muda a base das ações, variação extrema
+    // sem evento e categoria especial de negociação.
     const day = (d) => Date.parse(d) / 864e5;
     const curta = rows.filter(([, st, q]) => st.desde && !st.quebra && day(q.dt) - day(st.desde) < 350).map(([tk, st]) => `${tk} desde ${F.date(st.desde)}`);
-    const saltos = rows.filter(([, st]) => st.quebra).map(([tk, st]) => `${tk} teve um salto de mais de 60% entre dois fechamentos em ${F.date(st.quebra)} (grupamento, desdobramento ou movimento extremo): `
-      + 'média e faixa contam só os pregões a partir dele.');
+    const eventos = rows.filter(([, st]) => st.quebra).map(([tk, st]) => `A B3 marcou ${EVENTO_B3[st.evento] || 'evento societário'} de ${tk} em ${F.date(st.quebra)}: `
+      + 'média e faixa contam só os pregões a partir dessa data.');
+    const saltos = rows.filter(([, st]) => st.salto && F.ok(st.saltoVar)).map(([tk, st]) => `${tk} ${st.saltoVar > 0 ? 'subiu' : 'caiu'} ${F.pct(Math.abs(st.saltoVar))} de um pregão para o outro em `
+      + `${F.date(st.salto)}, sem evento societário marcado pela B3` + (day(last) - day(st.salto) < 90 ? ': a média de 90 dias junta preços de antes e de depois.' : '.'));
     const especiais = rows.filter(([, st]) => SITUACAO_B3[st.bdi]).map(([tk, st]) => `A B3 negocia ${tk} na categoria de companhia ${SITUACAO_B3[st.bdi]}.`);
     return block({ title: 'Negociação na B3', unit: 'R$ por ação; giro em R$ por pregão', flush: true, scrollX: true, body: table,
       foot: 'Fonte: B3, cotações históricas do mercado à vista (lote-padrão), sem ajuste por proventos. Média de 90 dias: volume financeiro dividido pela quantidade negociada nos 90 dias '
         + 'corridos até o último pregão. Giro médio: volume financeiro por pregão; dia sem negócio conta como zero.'
         + (curta.length ? ` A base tem menos de 52 semanas de pregões: a faixa conta ${curta.join(', ')}.` : '')
-        + [...saltos, ...especiais].map((x) => ' ' + x).join('') });
+        + [...eventos, ...saltos, ...especiais].map((x) => ' ' + x).join('') });
   }
 
   /** O pregão do dia para os códigos da companhia (só com as cotações do dia ligadas). */
@@ -629,12 +634,17 @@ export async function mount(el, ctx, route) {
       foot: (audOf('acoes') ? audOf('acoes')[2] + ' ' : '') + 'Fonte: CVM, formulário de referência (capital social) e DFP/ITR (composição do capital e tesouraria).',
     });
     const hd = pack.hold;
+    // O % do capital usa as ações da data das carteiras: depois de grupamento ou desdobramento, as do balanço mais próximo dela.
+    const holdBase = !hd ? '' : Array.isArray(hd.base)
+      ? ` As participações são medidas sobre as ${F.int(hd.base[1])} ações do balanço de ${F.date(hd.base[0])}: a B3 marcou grupamento, bonificação ou desdobramento depois da data das carteiras.`
+      : hd.base === 0 ? ' Participações em branco: a B3 marcou grupamento, bonificação ou desdobramento depois da data das carteiras, e não há quantidade de ações conferida para aquela data.'
+      : hd.over ? ' Participações em branco: a soma das posições passa do total de ações informado à CVM.' : '';
     const funds = hd ? [
       block({ title: 'Gestoras com maior posição', unit: `${F.date(hd.dt)}, R$ e % do capital`, flush: true, scrollX: true,
         body: h('table', { class: 't model' }, h('thead', null, h('tr', null, h('th', { scope: 'col' }, 'Gestora'), ['Fundos', 'Posição', '% do capital'].map((x) => h('th', { class: 'num', scope: 'col' }, x)))),
           h('tbody', null, hd.g.map((g) => h('tr', null, h('td', { class: 'lbl', title: g[0] }, F.title(g[0] || 'Gestora não identificada')), h('td', { class: 'num rep' }, F.int(g[1])),
             h('td', { class: 'num rep' }, F.brl(g[2], false)), h('td', { class: 'num calc' }, F.ok(g[3]) ? F.pct(g[3] / 100, 2) : F.DASH))))),
-        foot: `Fonte: CVM, composição das carteiras de fundos (CDA). ${F.int(hd.n)} fundos brasileiros somavam ${F.brl(hd.vl)}${F.ok(hd.pct) ? `, ${F.pct(hd.pct / 100, 1)} do capital` : ''}. Não inclui investidores estrangeiros nem carteiras administradas.` }),
+        foot: `Fonte: CVM, composição das carteiras de fundos (CDA). ${F.int(hd.n)} fundos brasileiros somavam ${F.brl(hd.vl)}${F.ok(hd.pct) ? `, ${F.pct(hd.pct / 100, 1)} do capital` : ''}. Não inclui investidores estrangeiros nem carteiras administradas.${holdBase}` }),
       block({ title: 'Maiores fundos detentores', unit: `${F.date(hd.dt)}`, flush: true, scrollX: true,
         body: h('table', { class: 't model' }, h('thead', null, h('tr', null, ['Fundo', 'Gestora', 'Ação'].map((x) => h('th', { scope: 'col' }, x)), ['Posição', '% do capital'].map((x) => h('th', { class: 'num', scope: 'col' }, x)))),
           h('tbody', null, hd.f.map((x) => h('tr', null, h('td', { class: 'lbl', title: x[0], style: { maxWidth: '320px' } }, F.title(x[0])), h('td', { title: x[1], style: { maxWidth: '200px' } }, F.title(x[1] || '')),

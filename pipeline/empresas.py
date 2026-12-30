@@ -74,8 +74,25 @@ def share_counts(con: duckdb.DuckDBPyConnection, today: date | None = None) -> N
     """
     Tabela temporária ``acoes``: a quantidade de ações de cada companhia, decidida por ``pipeline/acoes.py`` entre o
     formulário de referência e a composição do capital das DFP/ITR, com a fonte, o estado e a alternativa.
+
+    Quando a B3 marcou grupamento ou desdobramento (``b3_evento``, feita em ``mercado``) e a contagem escolhida
+    não o reflete, a companhia fica sem quantidade (estado 'defasada', com a contagem antiga em ``alt_total`` e a
+    data do evento em ``t0``): cotação na base nova vezes quantidade na base antiga daria um valor de mercado
+    errado na proporção do evento.
     """
     today = today or date.today()
+    # Grupamentos e desdobramentos marcados pela B3, por companhia: (data, razão de preços média das classes).
+    marks: dict[int, list] = defaultdict(list)
+    marked: set[int] = set()
+    balances: list[tuple] = []     # (companhia, data do balanço, total como veio) das companhias com evento marcado
+    if con.execute("SELECT count(*) FROM information_schema.tables WHERE table_name = 'b3_evento'").fetchone()[0]:
+        marked = {cd for (cd,) in con.execute("SELECT DISTINCT cd_cvm FROM b3_evento").fetchall()}
+        for cd, d, letras, razao in con.execute("""
+            SELECT cd_cvm, dt, string_agg(DISTINCT evento, ''), exp(avg(ln(razao)))
+            FROM b3_evento WHERE razao > 0 GROUP BY cd_cvm, dt ORDER BY cd_cvm, dt
+        """).fetchall():
+            if ("G" in letras and razao > 1) or ("B" in letras and razao < 1):
+                marks[cd].append((d, razao))
     fre: dict[str, list] = defaultdict(list)
     for cnpj, tipo, dt, q_on, q_pn, total in con.execute(f"""
         WITH k AS (
@@ -156,6 +173,17 @@ def share_counts(con: duckdb.DuckDBPyConnection, today: date | None = None) -> N
             scaled = [(h.dt, A.scale_dem(h, r.total)[0].total) for h in hist[1:]]
             r.t0 = A.event_start(scaled, r.total)
         done.add(cd)
+        if cd in marked:
+            # A escala dos balanços é a do último, quando ele coincide com a contagem em uso; senão, a mais próxima.
+            s0 = A.scale_dem(hist[0], r.total)[1] if hist else 1
+            firm = bool(hist) and abs(hist[0].total * s0 / r.total - 1) <= A.SAME
+            known = [(h.dt, h.total * s0 if firm else A.scale_dem(h, r.total)[0].total) for h in hist]
+            balances += [(cd, h.dt, h.total) for h in hist]
+            stale = next(((d, k) for d, k in reversed(marks.get(cd, ())) if not A.count_reflects(d, k, r.total, r.dt, known)), None)
+            if stale:
+                rows.append((cd, None, None, None, None, None, r.fonte, "defasada", r.total, r.dt, None, None, stale[0],
+                             None, None, None, None, None))
+                continue
         # Conferência do lucro por ação com a contagem escolhida.
         k = A.eps_check(A.Count(r.on, r.pn, r.total), r.tes, periods, r.estado,
                         [(h.dt, A.scale_dem(h, r.total)[0].total) for h in hist])
@@ -170,6 +198,11 @@ def share_counts(con: duckdb.DuckDBPyConnection, today: date | None = None) -> N
                    lpa_media DOUBLE, lpa_de DOUBLE)""")
     if rows:
         con.executemany("INSERT INTO acoes VALUES (" + ", ".join("?" * 18) + ")", rows)
+    # A contagem de cada balanço das companhias com evento marcado, como veio (unidades ou milhares): denominador
+    # das posições de fundos, que são de uma data anterior (ver ``acoes.count_on``, que confere a escala).
+    con.execute("CREATE OR REPLACE TABLE acoes_balanco (cd_cvm INTEGER, dt DATE, total DOUBLE)")
+    if balances:
+        con.executemany("INSERT INTO acoes_balanco VALUES (?, ?, ?)", balances)
     states = defaultdict(int)
     for row in rows:
         states[row[7]] += 1

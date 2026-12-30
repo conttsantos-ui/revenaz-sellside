@@ -28,7 +28,7 @@ from pathlib import Path
 
 import duckdb
 
-from . import auditoria, config, fin, mercado
+from . import acoes, auditoria, config, fin, mercado
 from .fundos import CAPITAL_SUSPEITO
 from .util import log
 
@@ -167,8 +167,9 @@ def _add_quotes(con, data: dict) -> int:
                a um grupamento ou desdobramento que a contagem de ações já reflete (ver ``acoes.price_basis``);
                ``fonte`` = 'b3' (fechamento oficial do pregão) ou 'cvm' (fim de mês, carteiras de fundos)
     ``b3``   = [[código, média de 90 dias, pregões na média, giro médio de 21 pregões, de 63 pregões, dias com
-               negócio nos 63, pregões contados, máxima de 52 semanas, mínima, desde quando, data do salto de
-               preço, fechamento anterior, data dele, CODBDI], ...] — só com o arquivo da B3 (ver ``b3.resumo``)
+               negócio nos 63, pregões contados, máxima de 52 semanas, mínima, desde quando, data do evento que
+               reinicia média e faixa, fechamento anterior, data dele, CODBDI, letras do evento, data da última
+               variação extrema sem evento, variação], ...] — só com o arquivo da B3 (ver ``b3.resumo``)
     ``un``   = [ordinárias, preferenciais] de cada unit, quando a companhia tem unit
     ``capr`` = [[código, multiplicador], ...]: quantas ações de hoje cada cotação multiplica
     ``capx`` = 1 quando a receita é uma aproximação (ver ``mercado.cap_recipe``)
@@ -195,12 +196,15 @@ def _add_quotes(con, data: dict) -> int:
             last = d if last is None or d > last else last
         units = {cd: (a, b) for cd, a, b in con.execute("SELECT cd_cvm, n_on, n_pn FROM unit").fetchall()}
         if sourced and has(con, "b3_resumo"):
-            for r in con.execute("""
-                SELECT cd_cvm, ticker, media90, dias90, giro21, giro63, dias63, pregoes63, max52, min52, desde, quebra, px_ant, dt_ant, bdi
+            extra = "evento, salto, salto_var" if "salto" in auditoria._columns(con, "b3_resumo") else "NULL, NULL, NULL"
+            for r in con.execute(f"""
+                SELECT cd_cvm, ticker, media90, dias90, giro21, giro63, dias63, pregoes63, max52, min52, desde, quebra, px_ant, dt_ant, bdi,
+                       {extra}
                 FROM b3_resumo ORDER BY cd_cvm, coalesce(giro63, giro21) DESC NULLS LAST, ticker
             """).fetchall():
                 stats[r[0]].append([r[1], _clean(r[2], 4), r[3], _clean(r[4], 0), _clean(r[5], 0), r[6], r[7], _clean(r[8], 4),
-                                    _clean(r[9], 4), _clean(r[10]), _clean(r[11]), _clean(r[12], 4), _clean(r[13]), r[14]])
+                                    _clean(r[9], 4), _clean(r[10]), _clean(r[11]), _clean(r[12], 4), _clean(r[13]), r[14],
+                                    r[15], _clean(r[16]), _clean(r[17], 4)])
     col = {c: i for i, c in enumerate(data["cols"])}
     priced = 0
     for row in data["rows"]:
@@ -401,7 +405,11 @@ def _market_details(con) -> tuple[dict, dict]:
     ``px``   = [[código, [["AAAA-MM", cotação], ...]], ...] — só classes ainda negociadas; quando o código
                muda (ELET3 → AXIA3) a série continua sob o código atual.
     ``hold`` = {dt, n, vl, pct, g: [[gestora, fundos, valor, %], ...], f: [[fundo, gestora, código, valor, %], ...]}
-               com valores em reais e % sobre o total de ações da companhia.
+               com valores em reais e % sobre o total de ações da companhia. Quando a B3 marcou grupamento,
+               bonificação ou desdobramento depois da data das carteiras, o total é o do balanço mais próximo dessa
+               data (``acoes.count_on``) e vai em ``base`` = [data do balanço, ações]; ``base`` = 0 quando nenhum
+               balanço serve, e aí as participações ficam em branco. ``over`` = 1 quando a soma das posições
+               passa do total de ações: sinal de contagem errada, e as participações também ficam em branco.
     """
     precos: dict[int, list] = {}
     detentores: dict[int, dict] = {}
@@ -438,11 +446,25 @@ def _market_details(con) -> tuple[dict, dict]:
     rows = defaultdict(list)
     for row in con.execute("""
         SELECT cd_cvm, ticker, cnpj, fundo, coalesce(gestor, 'Gestor não informado'), coalesce(cnpj_gestor, gestor, ''), qt, vl, dt
-        FROM detentor ORDER BY cd_cvm, vl DESC
+        FROM detentor ORDER BY cd_cvm, vl DESC, cnpj, ticker
     """).fetchall():
         rows[row[0]].append(row[1:])
+    # Evento marcado pela B3 depois da data das carteiras: a participação se mede sobre a contagem daquela data.
+    marcados: dict[int, list] = defaultdict(list)
+    balancos: dict[int, list] = defaultdict(list)
+    if has(con, "b3_evento") and has(con, "acoes_balanco"):
+        for cd, d, k in con.execute(
+                "SELECT cd_cvm, dt, exp(avg(ln(razao))) FROM b3_evento WHERE razao > 0 GROUP BY 1, 2 ORDER BY 1, 2").fetchall():
+            marcados[cd].append((d, k))
+        for cd, d, x in con.execute("SELECT cd_cvm, dt, total FROM acoes_balanco ORDER BY 1, 2").fetchall():
+            balancos[cd].append((d, x))
+    now = dict(con.execute("SELECT cd_cvm, acoes_total FROM empresa WHERE acoes_total > 0").fetchall())
     for cd, items in rows.items():
         total_shares = shares.get(cd)
+        base = None
+        if any(d > items[0][7] for d, _ in marcados.get(cd, ())):
+            found = acoes.count_on(items[0][7], marcados[cd], now.get(cd), balancos.get(cd, []))
+            total_shares, base = (found[1], [found[0].isoformat(), round(found[1])]) if found else (None, 0)
 
         def pct(ticker: str, qt: float):
             per = units.get(cd) if ticker.endswith("11") else 1
@@ -462,6 +484,9 @@ def _market_details(con) -> tuple[dict, dict]:
                 tot_pct += share
             tot_vl += vl
         top_g = sorted(gest.values(), key=lambda g: -g[2])[:15]
+        over = bool(total_shares) and tot_pct > 100.5     # fundos com mais ações do que a companhia tem: contagem errada
+        if over:
+            total_shares = None
         detentores[cd] = {
             "dt": items[0][7].isoformat(),
             "n": len({i[1] for i in items}),
@@ -471,6 +496,10 @@ def _market_details(con) -> tuple[dict, dict]:
             "f": [[fundo, gestor, tk, round(vl), (lambda s: round(s, 2) if s is not None else None)(pct(tk, qt))]
                   for tk, cnpj, fundo, gestor, gid, qt, vl, d in items[:15]],
         }
+        if base is not None:
+            detentores[cd]["base"] = base
+        if over:
+            detentores[cd]["over"] = 1
     return precos, detentores
 
 

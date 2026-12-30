@@ -4,12 +4,18 @@ A B3 publica um arquivo por ano, atualizado a cada pregão, com um registro de 2
 dia. Daqui saem o fechamento oficial, a cotação média ponderada, o volume e a faixa de preços que o
 terminal usa no lugar do fechamento de fim de mês inferido das carteiras de fundos.
 
-Entram só as ações, units e BDRs do mercado à vista (TPMERC 010) negociados em lote-padrão: CODBDI 02
-e os códigos que a B3 usa para a mesma ação quando a companhia está em situação especial (05 sancionada,
-06 concordatária, 07 recuperação extrajudicial, 08 recuperação judicial, 09 administração especial,
-11 intervenção). Opções, termo, fracionário, fundos, direitos e leilões ficam de fora. Os preços vêm
-como foram negociados, sem ajuste por proventos nem por grupamento ou desdobramento; quem usa uma
-janela de datas precisa tratar a quebra (``resumo``).
+Entram só as ações, units e BDRs de companhias do mercado à vista (TPMERC 010) negociados em lote-padrão:
+CODBDI 02, os códigos que a B3 usa para a mesma ação quando a companhia está em situação especial (05
+sancionada, 06 concordatária, 07 recuperação extrajudicial, 08 recuperação judicial, 09 administração
+especial, 11 intervenção) e 35, onde ficam os BDRs com especificação DR1, DR2 e DR3. Opções, termo,
+fracionário, fundos, direitos, bônus de subscrição, BDRs de empresas e de ETFs do exterior (34 e 36) e
+leilões ficam de fora. Os preços vêm como foram negociados, sem ajuste por proventos nem por grupamento
+ou desdobramento; quem usa uma janela de datas precisa tratar a quebra (``resumo``).
+
+Conferido contra o arquivo de 2026 baixado em 30/12/2026: registros de 245 posições, rodapé com o total de
+registros de cotação, preços e volume com duas casas implícitas, e a marca de evento na especificação
+("ON  EG  NM" no dia do grupamento). Um nome com letra acentuada vem em UTF-8 e ocupa um byte a mais: a
+linha é decodificada antes de ser cortada.
 
 Leiaute do registro de cotação (posições do documento da B3, a contar de 1):
 
@@ -44,9 +50,12 @@ OUT = config.WAREHOUSE / "b3"
 URL = "https://bvmf.bmfbovespa.com.br/InstDados/SerHist/COTAHIST_A{ano}.ZIP"
 MAX_AGE_HOURS = 12
 LINE = 245
-# CODBDI do lote-padrão de ações: o normal e os de companhias em situação especial (a ação é a mesma).
+# CODBDI do lote-padrão de ações: o normal, os de companhias em situação especial (a ação é a mesma) e o dos BDRs
+# de companhias (especificação DR1, DR2, DR3). O texto completa a frase "companhia ...", quando há o que dizer.
 BDI = {"02": "lote-padrão", "05": "sancionada", "06": "concordatária", "07": "em recuperação extrajudicial",
-       "08": "em recuperação judicial", "09": "em regime de administração especial temporária", "11": "sob intervenção"}
+       "08": "em recuperação judicial", "09": "em regime de administração especial temporária", "11": "sob intervenção",
+       "35": "BDR"}
+BDI_NORMAL = frozenset({"02", "35"})      # categorias sem nada de especial a dizer sobre a companhia
 BDI_BYTES = frozenset(k.encode() for k in BDI)
 MERCADO_A_VISTA = "010"
 MIN_DIAS_DO_ANO_ANTERIOR = 15     # o arquivo do ano anterior só é baixado se cobrir mais que isso da janela de um ano
@@ -58,7 +67,12 @@ COLS = ["dt", "ticker", "nome", "especi", "abertura", "maxima", "minima", "media
 DIAS_MEDIA = 90                   # dias corridos da cotação média (Lei 6.404, art. 256, II, a)
 PREGOES_GIRO = (21, 63)           # pregões do giro médio: cerca de um e de três meses
 DIAS_FAIXA = 365                  # faixa de preços de 52 semanas
-QUEBRA = math.log(1.6)            # salto entre dois fechamentos seguidos que denuncia grupamento ou desdobramento
+SALTO = math.log(1.6)             # variação entre dois fechamentos seguidos (+60% ou -37,5%) que merece aviso
+# Eventos que mudam a quantidade de ações e deixam os preços de antes fora de base: G grupamento, B bonificação
+# (é também como a B3 marca o desdobramento). Dividendo (D), juros (J), rendimento ou restituição (R), subscrição (S)
+# e cisão (C) mexem no preço sem mudar a base: não reiniciam a janela.
+EVENTOS_DE_BASE = frozenset("GB")
+EVENTO_NOME = {"G": "grupamento", "B": "bonificação ou desdobramento", "BG": "bonificação e grupamento"}
 
 
 class Recusado(RuntimeError):
@@ -140,11 +154,32 @@ def parse_line(line: str) -> tuple | None:
             line[230:242].strip(), line[10:12])
 
 
+def marca(especi: str | None) -> str:
+    """
+    Letras do evento que a B3 anota na especificação do papel, nas posições 5 a 7: "ON  EG  NM" → "G",
+    "PN  EDJ N2" → "DJ", "ON      NM" → "". A marca aparece no primeiro pregão "ex" e fica por alguns pregões.
+    """
+    m = (especi or "")[4:7].strip()
+    return m[1:] if 2 <= len(m) <= 3 and m[0] == "E" and m[1:].isalpha() and m[1:].isupper() else ""
+
+
+def _decode(raw: bytes) -> str:
+    """O arquivo vem em UTF-8 (nome com acento ocupa dois bytes); os antigos, em Latin-1."""
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("latin-1")
+
+
 def read_cotahist(zip_path: Path):
-    """Percorre os registros de cotação de um COTAHIST compactado. Devolve (linhas, total do rodapé, registros lidos)."""
+    """
+    Percorre os registros de cotação de um COTAHIST compactado. Devolve (linhas, total do rodapé, registros
+    lidos); ``read_cotahist.descartados`` guarda quantos registros do lote-padrão à vista não puderam ser lidos.
+    """
     rows: list[tuple] = []
     trailer = None
     seen = 0
+    read_cotahist.descartados = 0
     with zipfile.ZipFile(zip_path) as z:
         names = [n for n in z.namelist() if n.upper().endswith(".TXT")]
         if len(names) != 1:
@@ -155,9 +190,11 @@ def read_cotahist(zip_path: Path):
                 if kind == b"01":
                     seen += 1
                     if raw[10:12] in BDI_BYTES and raw[24:27] == b"010":   # filtro barato antes de decodificar
-                        row = parse_line(raw.decode("latin-1"))
+                        row = parse_line(_decode(raw))
                         if row:
                             rows.append(row)
+                        else:
+                            read_cotahist.descartados += 1
                 elif kind == b"99":
                     try:
                         trailer = int(raw[31:42])
@@ -181,6 +218,12 @@ def load(con: duckdb.DuckDBPyConnection) -> None:
         # O rodapé conta os registros do arquivo (com cabeçalho e rodapé): confere se a leitura foi até o fim.
         if trailer is not None and trailer not in (seen, seen + 2):
             raise RuntimeError(f"{zp.name}: o rodapé declara {trailer} registros e a leitura achou {seen} cotações")
+        fora = read_cotahist.descartados
+        if fora:
+            # Registro sem preço de fechamento ou com campo ilegível. Poucos são normais; muitos, leiaute diferente.
+            log(f"b3: {ano}: {fora:,} registros do lote-padrão à vista ficaram de fora (sem fechamento ou ilegíveis)")
+            if fora > 0.02 * (len(rows) + fora):
+                raise RuntimeError(f"{zp.name}: {fora:,} de {len(rows) + fora:,} registros do lote-padrão não puderam ser lidos; o leiaute mudou?")
         if not rows:
             raise RuntimeError(f"{zp.name}: nenhum registro do lote-padrão à vista; o leiaute mudou?")
         tmp = OUT / f"cotahist_{ano}.csv"
@@ -208,26 +251,40 @@ def resumo(serie: list[tuple], pregoes: list[dt.date]) -> dict | None:
     """
     Resumo de um papel a partir da série diária.
 
-    ``serie``: (data, fechamento, máxima, mínima, quantidade, volume) em ordem crescente, só dias com negócio.
+    ``serie``: (data, fechamento, máxima, mínima, quantidade, volume[, CODBDI, especificação]) em ordem crescente,
+    só dias com negócio.
     ``pregoes``: todos os dias de pregão do mercado, em ordem crescente (o papel pode não negociar em alguns).
 
     Devolve fechamento e data, fechamento anterior, cotação média ponderada de 90 dias corridos (volume ÷
     quantidade), giro financeiro médio diário em 21 e 63 pregões (dias sem negócio contam como zero), dias
     com negócio nos 63 pregões, máxima e mínima de 52 semanas e desde quando essa janela tem dados.
 
-    Preços sem ajuste: um salto de mais de 60% entre dois fechamentos seguidos é tratado como grupamento ou
-    desdobramento, e média e faixa só usam os pregões a partir dele (``quebra`` guarda a data). As janelas
-    terminam no último pregão do mercado, não no último negócio do papel.
+    Preços sem ajuste. Quando a B3 marca na especificação um evento que muda a quantidade de ações (grupamento,
+    bonificação ou desdobramento), os preços de antes estão em outra base: média e faixa só usam os pregões a
+    partir do primeiro dia da marca (``quebra`` guarda a data e ``evento`` as letras). Variação de mais de 60%
+    para cima ou 37,5% para baixo entre dois fechamentos, sem essa marca, é movimento de mercado: fica na conta
+    e ``salto`` guarda a data e ``salto_var`` a variação do mais recente. ``eventos`` lista todos os eventos de
+    base da série: (data, letras, fechamento do dia ÷ fechamento anterior). As janelas terminam no último pregão
+    do mercado, não no último negócio do papel.
     """
     serie = [p for p in serie if p[1] and p[1] > 0]
     if not serie or not pregoes:
         return None
     fim = pregoes[-1]
     last = serie[-1]
-    quebra = None
+    quebra = evento = salto = salto_var = None
+    eventos: list[tuple] = []
     for a, b in zip(serie, serie[1:]):
-        if abs(math.log(b[1] / a[1])) > QUEBRA:
-            quebra = b[0]
+        antes = set(marca(a[7])) if len(a) > 7 else set()
+        depois = set(marca(b[7])) if len(b) > 7 else set()
+        novo = (depois & EVENTOS_DE_BASE) - antes          # a marca fica por vários pregões: vale o primeiro
+        if novo:
+            quebra, evento = b[0], "".join(sorted(novo))
+            eventos.append((b[0], evento, b[1] / a[1]))
+        elif abs(math.log(b[1] / a[1])) > SALTO:
+            salto, salto_var = b[0], b[1] / a[1] - 1
+    if salto and quebra and salto < quebra:
+        salto = salto_var = None           # anterior ao evento: está fora da janela que sobrou
     base = [p for p in serie if quebra is None or p[0] >= quebra]
 
     desde_media = fim - dt.timedelta(days=DIAS_MEDIA)
@@ -250,5 +307,6 @@ def resumo(serie: list[tuple], pregoes: list[dt.date]) -> dict | None:
         "media90": media, "dias90": len(janela),
         "giro21": giro[PREGOES_GIRO[0]], "giro63": giro[PREGOES_GIRO[1]], "dias63": dias_neg, "pregoes63": len(ultimos),
         "max52": max((p[2] for p in faixa), default=None), "min52": min((p[3] for p in faixa), default=None),
-        "desde": faixa[0][0] if faixa else None, "quebra": quebra,
+        "desde": faixa[0][0] if faixa else None, "quebra": quebra, "evento": evento, "salto": salto, "salto_var": salto_var,
+        "eventos": eventos,
     }

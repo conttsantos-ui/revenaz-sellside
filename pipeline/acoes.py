@@ -38,6 +38,10 @@ DRIFT = 0.10            # diferença pequena sem árbitro (opções exercidas, c
 UNCHANGED = 0.0005      # o balanço "não se mexeu" de um trimestre para o outro
 FRESH_DAYS = 400        # linha de capital do FRE aprovada até este prazo antes do balanço ainda é notícia recente
 PRICE_LAG_DAYS = 120    # sem salto na série até este prazo depois da aprovação: cotação ainda na base antiga
+HISTORY_DAYS = 400      # balanços que servem de prova de que a contagem mudou antes de o evento chegar ao pregão
+NEAR_DAYS = 200         # balanço que serve de contagem para uma data: até este prazo dela
+JUMP_TOL = 1.6          # razão de contagens a até 1,6 vez do salto do preço (o primeiro pregão na base nova oscila muito)
+MARK_BEFORE_DAYS = 90   # sem balanço na contagem antiga: evento marcado pela bolsa até tantos dias antes da aprovação
 
 FRE_ORDER = {"Capital Emitido": 0, "Capital Integralizado": 1, "Capital Subscrito": 2}
 
@@ -92,6 +96,7 @@ ESTADOS = {
     "evento": "Grupamento ou desdobramento: as duas fontes diferem pelo fator do evento.",
     "divergente": "As fontes divergem e não há como decidir com segurança.",
     "so_fre": "Só o formulário de referência informa a quantidade.",
+    "defasada": "A bolsa marcou grupamento ou desdobramento depois da última contagem informada à CVM; a quantidade fica em branco.",
 }
 
 
@@ -466,6 +471,119 @@ def price_basis(series: list[tuple[date, float]], t0: date | None, fator: float)
         if abs(step - target) < abs(step):
             return "depois"
     return "antes" if (last_dt - t0).days <= PRICE_LAG_DAYS else "depois"
+
+
+def marked_basis(events: list[tuple[date, str, float]], fator: float | None, since: date | None, last_dt: date) -> str | None:
+    """
+    A base da cotação pelos eventos que a bolsa marcou no papel. `events`: (data, letras, razão de preços), com G
+    para grupamento e B para bonificação ou desdobramento; `fator`: contagem anterior ÷ atual (acima de 1 pede
+    grupamento, abaixo pede bonificação ou desdobramento); `since`: só valem eventos depois desta data.
+
+    'depois' quando um evento do sentido certo aconteceu até `last_dt` (a data da cotação); 'antes' quando só
+    aconteceu depois dela; None quando a bolsa não marcou nada que decida, e aí quem julga é `price_basis`, pela
+    série de preços. A data marcada pela bolsa vale mais que a busca de um salto a partir da aprovação: a data que
+    a companhia informa pode ser a de uma alteração de capital posterior ao primeiro pregão na base nova.
+    """
+    if not fator or fator <= 0 or abs(math.log(fator)) < math.log(BIG) - 1e-9:
+        return None
+    letra = "G" if fator > 1 else "B"
+    hits = [d for d, letras, _ in events if letra in (letras or "") and (since is None or d > since)]
+    if not hits:
+        return None
+    return "depois" if min(hits) <= last_dt else "antes"
+
+
+def mark_window(fonte: str | None, t0: date | None, alt_dt: date | None) -> date | None:
+    """
+    A partir de quando um evento marcado pela bolsa pode ser o da mudança de contagem (o `since` de `marked_basis`).
+    Contagem do formulário de referência: a mais antiga entre a aprovação e o balanço que ainda mostrava a contagem
+    anterior; contagem do balanço: o último balanço na contagem anterior. Em qualquer caso com uma folga, porque o
+    balanço pode demorar a mostrar a mudança.
+    """
+    ref = min(filter(None, (t0, alt_dt)), default=None) if fonte == "FRE" else t0
+    return ref - timedelta(days=MARK_BEFORE_DAYS) if ref else None
+
+
+def count_reflects(event_dt: date, razao: float | None, total: float | None, dt: date | None,
+                   history: list[tuple[date, float]]) -> bool:
+    """
+    A contagem em uso já reflete o grupamento ou desdobramento que a bolsa marcou em `event_dt`?
+
+    `razao`: fechamento do primeiro pregão na base nova ÷ fechamento anterior (perto de 10 num grupamento de 10
+    para 1). `total` e `dt`: a contagem em uso e a data a que se refere. `history`: (data, total na mesma escala)
+    dos balanços. Só julga salto de grupamento ou desdobramento (a partir de `BIG`).
+
+    Reflete quando a mudança está registrada: a contagem em uso difere de algum balanço dos `HISTORY_DAYS`
+    anteriores ao evento, no sentido do evento, em pelo menos `BIG` vezes (a proporção exata não é exigida, porque
+    reestruturação costuma juntar grupamento e aumento de capital); ou algum balanço posterior ao evento mostra essa
+    mudança em relação ao último anterior (a contagem pode ter mudado de novo depois: desdobramento seguido de
+    grupamento volta ao número de partida). Sem registro, contagem de data anterior ao evento não o reflete;
+    contagem de data posterior só é recusada quando ficou idêntica à do último balanço anterior ao evento (a
+    companhia repetiu o número antigo).
+    """
+    if not razao or razao <= 0 or abs(math.log(razao)) < math.log(BIG) - 1e-9 or not total or total <= 0:
+        return True
+    sign = 1 if razao > 1 else -1          # grupamento: a contagem cai; desdobramento ou bonificação: sobe
+    earlier = sorted(((d, old) for d, old in history
+                      if d and old and old > 0 and d < event_dt and (event_dt - d).days <= HISTORY_DAYS), reverse=True)
+    big = math.log(BIG) - 1e-9
+    if any(sign * math.log(old / total) >= big for _, old in earlier):
+        return True
+    if earlier and any(sign * math.log(earlier[0][1] / now) >= big
+                       for d, now in history if d and now and now > 0 and d >= event_dt):
+        return True
+    if dt and dt >= event_dt:
+        return not (earlier and _rel(earlier[0][1], total) <= SAME)
+    return False
+
+
+def count_on(day: date, events: list[tuple[date, float]], now_total: float | None,
+             history: list[tuple[date, float]]) -> tuple[date, float] | None:
+    """
+    A quantidade de ações na data `day`, quando a bolsa marcou grupamento, bonificação ou desdobramento depois dela:
+    o balanço mais próximo de `day` que está na mesma base. É o denominador das posições de fundos, que a CVM divulga
+    com meses de defasagem: dividir posição antiga pela contagem de hoje erra na proporção do evento.
+
+    `events`: (data, razão de preços) de todos os eventos marcados. `history`: (data, total como veio no balanço, em
+    unidades ou em milhares). `now_total`: a contagem em uso hoje, já depois dos eventos (None quando não é
+    conhecida, e aí não há como conferir nada). Serve o balanço sem evento entre ele e `day`, a até `NEAR_DAYS`
+    dias, cuja razão para a contagem de hoje fique a até `JUMP_TOL` vezes do salto somado dos eventos posteriores a
+    `day`; a mesma conferência escolhe a escala do balanço. Ficam de fora o balanço entregue depois do evento, que
+    às vezes já traz a contagem nova mesmo com data anterior, e a companhia que mudou o capital junto com o evento:
+    nesses casos a contagem da data não é conhecida. Devolve (data do balanço, total em unidades) ou None.
+    """
+    after = [k for d, k in events if d > day and k and k > 0]
+    if not after or not now_total or now_total <= 0:
+        return None
+    jump = sum(math.log(k) for k in after)
+    marks = [d for d, _ in events]
+    near = sorted(((abs((d - day).days), d, x) for d, x in history if d and x and x > 0), key=lambda c: (c[0], c[1]))
+    for gap, d, x in near:
+        if gap > NEAR_DAYS:
+            break
+        lo, hi = min(d, day), max(d, day)
+        if any(lo < m <= hi for m in marks):
+            continue                      # há evento entre o balanço e a data: bases diferentes
+        for scale in (1, 1000):
+            if abs(math.log(x * scale / now_total) - jump) <= math.log(JUMP_TOL):
+                return d, x * scale
+    return None
+
+
+def describe_stale(count: float | None, count_dt: date | None, event_dt: date | None, razao: float | None) -> tuple[str, str]:
+    """(nível, frase) da contagem anterior a um grupamento ou desdobramento que a bolsa já marcou (estado 'defasada')."""
+    if razao and razao > 0:
+        k = razao if razao >= 1 else 1 / razao
+        times = f"{k:.1f}".replace(".", ",")
+        what = "grupamento" if razao >= 1 else "bonificação ou desdobramento"
+        jump = f" (o preço fechou {times} vezes {'acima' if razao >= 1 else 'abaixo'} do pregão anterior)"
+    else:
+        what, jump = "grupamento ou desdobramento", ""
+    have = f"{_n(count)} em {_d(count_dt)}" if count else "a que consta"
+    return "atencao", (f"A B3 marcou {what} das ações em {_d(event_dt)}{jump}, mas a última quantidade de ações informada à "
+                       f"CVM, {have}, é anterior ao evento. Cotação na base nova com quantidade na base antiga erraria o valor "
+                       "de mercado nessa mesma proporção: a ficha fica sem quantidade de ações, valor de mercado e múltiplos de "
+                       "mercado até a companhia atualizar o capital na CVM.")
 
 
 def basis_factor(px: float | None, ref: float | None, fator: float | None) -> float:

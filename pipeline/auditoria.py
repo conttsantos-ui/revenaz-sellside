@@ -93,14 +93,22 @@ def price_bases(con: duckdb.DuckDBPyConnection, fonte: str | None = None) -> dic
     Julga a cotação em uso: a série diária da B3 quando é dela o fechamento (emendada na mensal das carteiras de
     fundos, que vai mais longe no tempo), senão a mensal. Com ``fonte='cvm'`` julga sempre a mensal: é a base das
     carteiras de fundos, que têm a data delas e não a do último pregão.
+
+    Quando a B3 marcou o grupamento ou desdobramento no papel (``b3_evento``), a data da marca decide: cotação
+    de pregão igual ou posterior já é da base nova. Só na falta da marca procura-se o salto na série de preços.
     """
     tables = {r[0] for r in con.execute("SELECT table_name FROM information_schema.tables").fetchall()}
     if "preco_mensal" not in tables or "empresa" not in tables:
         return {}
-    events = {cd: (t0, k) for cd, t0, k in con.execute(
-        "SELECT cd_cvm, acoes_t0, acoes_fator FROM empresa WHERE acoes_fator IS NOT NULL").fetchall()}
+    dated = "acoes_fonte, acoes_alt_dt" if {"acoes_fonte", "acoes_alt_dt"} <= _columns(con, "empresa") else "NULL, NULL"
+    events = {cd: (t0, k, acoes.mark_window(src, t0, alt_dt)) for cd, t0, k, src, alt_dt in con.execute(
+        f"SELECT cd_cvm, acoes_t0, acoes_fator, {dated} FROM empresa WHERE acoes_fator IS NOT NULL").fetchall()}
     if not events:
         return {}
+    marks: dict[str, list] = defaultdict(list)
+    if "b3_evento" in tables:
+        for tk, d, letras, razao in con.execute("SELECT ticker, dt, evento, razao FROM b3_evento ORDER BY ticker, dt").fetchall():
+            marks[tk].append((d, letras, razao))
     series: dict[str, list] = defaultdict(list)
     owner: dict[str, int] = {}
     for cd, tk, d, px in con.execute("SELECT cd_cvm, ticker, dt, preco FROM preco_mensal ORDER BY ticker, dt").fetchall():
@@ -121,8 +129,8 @@ def price_bases(con: duckdb.DuckDBPyConnection, fonte: str | None = None) -> dic
             series[tk] = [pt for pt in series.get(tk, []) if pt[0] < pts[0][0]] + pts
     out = {}
     for tk, pts in series.items():
-        t0, k = events[owner[tk]]
-        if acoes.price_basis(pts, t0, k) == "antes":
+        t0, k, since = events[owner[tk]]
+        if (acoes.marked_basis(marks.get(tk, []), k, since, pts[-1][0]) or acoes.price_basis(pts, t0, k)) == "antes":
             out[tk] = "antes"
     return out
 
@@ -132,13 +140,18 @@ B3_PARADA = 7           # dias sem negócio, contados do último pregão, a part
 
 
 def b3_verdict(tk: str, dt: date, fundos: int, ultimo: date | None, confere: tuple | None,
-               quebra: date | None = None, bdi: str | None = None) -> tuple[str, str]:
+               quebra: date | None = None, bdi: str | None = None, evento: str | None = None,
+               salto: date | None = None, salto_var: float | None = None) -> tuple[str, str]:
     """
     Veredito da cotação quando ela é o fechamento oficial da B3: ``(nível, frase)``.
 
     ``confere`` = (data da CVM, preço dos fundos, data do negócio na B3, fechamento da B3, diferença): o fechamento
     do fim do mês contra o preço que os fundos informaram à CVM para a mesma data. São duas fontes independentes;
     quando não batem, alguma coisa mudou no papel (provento, grupamento, troca de código) ou há erro numa delas.
+
+    ``quebra`` e ``evento``: dia e tipo do evento que a B3 marcou e que reinicia média e faixa. ``salto`` e
+    ``salto_var``: variação extrema entre dois fechamentos sem evento marcado (ver ``b3.resumo``); vira nota quando
+    cai dentro da janela da média de 90 dias, porque a média junta dois patamares de preço.
     """
     from . import b3
 
@@ -146,8 +159,8 @@ def b3_verdict(tk: str, dt: date, fundos: int, ultimo: date | None, confere: tup
     nivel = "ok"
     if ultimo and (ultimo - dt).days > B3_PARADA:
         nivel = "nota"
-        texto = (f"Último negócio na B3 em {_dia(dt)} ({tk}), antes do pregão mais recente ({_dia(ultimo)}): ação pouco "
-                 "negociada, o preço pode não refletir o valor de hoje.")
+        texto = (f"Último negócio na B3 em {_dia(dt)} ({tk}); o pregão mais recente é o de {_dia(ultimo)}. Papel pouco "
+                 "negociado ou parado: o preço pode não refletir o valor de hoje.")
     if confere:
         dt_cvm, px_cvm, dt_b3, px_b3, dif = confere
         if abs(dif) <= CONFERE_TOL:
@@ -161,9 +174,18 @@ def b3_verdict(tk: str, dt: date, fundos: int, ultimo: date | None, confere: tup
     else:
         texto += " Sem preço de fundos na CVM para conferir: menos de três fundos informam o papel."
     if quebra:
-        texto += (f" Salto de mais de 60% entre dois fechamentos em {_dia(quebra)} (grupamento, desdobramento ou movimento "
-                  "extremo): a média de 90 dias e a faixa de 52 semanas contam só os pregões a partir dele.")
-    if bdi and bdi != "02" and bdi in b3.BDI:
+        texto += (f" A B3 marcou {b3.EVENTO_NOME.get(evento or '', 'evento societário')} em {_dia(quebra)}: a média de 90 dias "
+                  "e a faixa de 52 semanas contam só os pregões a partir dessa data.")
+    if salto and salto_var is not None:
+        mexeu = f"{'subiu' if salto_var > 0 else 'caiu'} {_pct(abs(salto_var))}"
+        if ultimo and (ultimo - salto).days < b3.DIAS_MEDIA:
+            nivel = "nota" if nivel == "ok" else nivel
+            texto += (f" Em {_dia(salto)} o fechamento {mexeu} de um pregão para o outro, sem evento societário marcado pela "
+                      "B3: a média de 90 dias junta preços de antes e de depois desse movimento.")
+        else:
+            texto += (f" Em {_dia(salto)} o fechamento {mexeu} de um pregão para o outro, sem evento societário marcado "
+                      "pela B3 (movimento de mercado, mantido na faixa de 52 semanas).")
+    if bdi and bdi not in b3.BDI_NORMAL and bdi in b3.BDI:
         texto += f" A B3 negocia o papel na categoria de companhia {b3.BDI[bdi]}."
     return nivel, texto
 
@@ -220,6 +242,11 @@ def build(con: duckdb.DuckDBPyConnection) -> None:
     universe = {cd for (cd,) in con.execute("SELECT cd_cvm FROM empresa").fetchall()}
 
     # ------------------------------------------------------------------ ações e lucro por ação
+    # Razão de preços dos eventos que a B3 marcou, para a frase da contagem que ficou para trás (estado 'defasada').
+    saltos: dict[tuple, float] = {}
+    if con.execute("SELECT count(*) FROM information_schema.tables WHERE table_name = 'b3_evento'").fetchone()[0]:
+        saltos = {(cd, d): k for cd, d, k in con.execute(
+            "SELECT cd_cvm, dt, exp(avg(ln(razao))) FROM b3_evento WHERE razao > 0 GROUP BY cd_cvm, dt").fetchall()}
     for (cd, estado, fonte, total, tes, dt, alt, alt_dt, fator, t0, motivo, erro, margem, media, de) in con.execute("""
         SELECT cd_cvm, acoes_estado, acoes_fonte, acoes_total, acoes_tesouraria, dt_acoes, acoes_alt, acoes_alt_dt,
                acoes_fator, acoes_t0, lpa_motivo, lpa_erro, lpa_margem, lpa_media, lpa_de FROM empresa
@@ -228,6 +255,9 @@ def build(con: duckdb.DuckDBPyConnection) -> None:
             if cd in listed:
                 rows.append((cd, "acoes", "atencao", "Quantidade de ações não informada no formulário de referência; "
                                                      "sem ela não há valor de mercado."))
+            continue
+        if estado == "defasada":
+            rows.append((cd, "acoes", *acoes.describe_stale(alt, alt_dt, t0, saltos.get((cd, t0)))))
             continue
         rows.append((cd, "acoes", *acoes.describe(estado, fonte, total, tes, dt, alt, alt_dt, fator, t0)))
         verdict = lpa_verdict(motivo, erro, margem, media, de, total)
@@ -421,6 +451,8 @@ def build(con: duckdb.DuckDBPyConnection) -> None:
     last_px = last_b3 = None
     b3_extra: dict[str, tuple] = {}
     confere: dict[str, tuple] = {}
+    parado: dict[str, tuple] = {}
+    primeiro_b3 = None
     tables = {r[0] for r in con.execute("SELECT table_name FROM information_schema.tables").fetchall()}
     if "cotacao" in tables:
         sourced = "fonte" in _columns(con, "cotacao")
@@ -435,7 +467,13 @@ def build(con: duckdb.DuckDBPyConnection) -> None:
             if fonte == "b3":
                 last_b3 = dt if last_b3 is None or dt > last_b3 else last_b3
         if sourced and "b3_resumo" in tables:
-            b3_extra = {tk: (quebra, bdi) for tk, quebra, bdi in con.execute("SELECT ticker, quebra, bdi FROM b3_resumo").fetchall()}
+            cols = _columns(con, "b3_resumo")
+            b3_extra = {r[0]: r[1:] for r in con.execute(
+                "SELECT ticker, quebra, bdi, evento, salto, salto_var FROM b3_resumo" if "salto" in cols else
+                "SELECT ticker, quebra, bdi, NULL, NULL, NULL FROM b3_resumo").fetchall()}
+        if sourced and "b3_parado" in tables:
+            parado = {tk: (d, px) for tk, d, px in con.execute("SELECT ticker, dt, preco FROM b3_parado").fetchall()}
+            primeiro_b3 = con.execute("SELECT min(dt) FROM b3_fechamento").fetchone()[0] if "b3_fechamento" in tables else None
         if sourced and "b3_confere" in tables:
             confere = {r[0]: r[1:] for r in con.execute("SELECT ticker, dt_cvm, px_cvm, dt_b3, px_b3, dif FROM b3_confere").fetchall()}
     # Falta de cotação recente de uma classe: o valor de mercado sai por aproximação, e a frase diz qual.
@@ -480,12 +518,18 @@ def build(con: duckdb.DuckDBPyConnection) -> None:
             rows.append((cd, "cotacao", "nota", f"A cotação de {_dia(dt)} é anterior ao grupamento ou desdobramento: o valor de "
                                                 "mercado usa a quantidade de ações de antes do evento, na mesma base da cotação."))
         elif fonte == "b3":
-            nivel, texto = b3_verdict(tk, dt, nf, last_b3, confere.get(tk), *b3_extra.get(tk, (None, None)))
+            nivel, texto = b3_verdict(tk, dt, nf, last_b3, confere.get(tk), *b3_extra.get(tk, ()))
             extra = aproximacao(cd, q)
             rows.append((cd, "cotacao", "nota" if extra and nivel == "ok" else nivel, texto + extra))
         elif last_b3:
-            rows.append((cd, "cotacao", "nota", f"Sem negócio na B3 nos últimos cem dias: a cotação de {_dia(dt)} é o preço que {nf} "
-                                                f"fundos informaram à CVM ({tk}), o do último negócio que houve."))
+            if tk in parado:
+                onde = f"O último negócio na B3 foi em {_dia(parado[tk][0])}, a R$ {_num(parado[tk][1], 2)}"
+            elif primeiro_b3:
+                onde = f"A B3 não registra negócio com esse código desde {_dia(primeiro_b3)}, pelo menos"
+            else:
+                onde = "Sem negócio na B3 nos últimos cem dias"
+            rows.append((cd, "cotacao", "nota", f"{onde}: a cotação de {_dia(dt)} é o preço que {nf} fundos informaram à CVM "
+                                                f"({tk}), sem negócio recente que o confirme."))
         elif dt < last_px:
             rows.append((cd, "cotacao", "nota", f"Cotação de {_dia(dt)}, anterior ao último fechamento disponível ({_dia(last_px)}): "
                                                 "ação pouco negociada. Ligue as cotações do dia para o preço atual."))

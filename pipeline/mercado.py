@@ -140,6 +140,8 @@ def b3_cotacoes(con: duckdb.DuckDBPyConnection, glob: str | None = None) -> int:
 
     - ``b3_fechamento``  série diária dos códigos vigentes (quando o código muda, a série continua sob o atual)
     - ``b3_resumo``      por código: ver ``b3.resumo``; ``bdi`` é a situação do papel no último pregão
+    - ``b3_parado``      códigos com negócio no arquivo, mas não nos últimos 100 dias: data e preço do último
+    - ``b3_evento``      grupamentos, bonificações e desdobramentos que a B3 marcou no papel, com o salto do preço
     - ``b3_confere``     o fechamento da B3 no fim do mês contra o preço que os fundos informaram à CVM
     - ``cotacao``        a cotação em uso, com ``fonte`` ('b3' ou 'cvm') e ``giro`` (R$ por dia, só da B3)
 
@@ -152,7 +154,10 @@ def b3_cotacoes(con: duckdb.DuckDBPyConnection, glob: str | None = None) -> int:
     glob = glob or B3_GLOB
     con.execute("""CREATE OR REPLACE TABLE b3_resumo (cd_cvm INTEGER, ticker VARCHAR, classe VARCHAR, dt DATE, px DOUBLE,
         px_ant DOUBLE, dt_ant DATE, media90 DOUBLE, dias90 INTEGER, giro21 DOUBLE, giro63 DOUBLE, dias63 INTEGER,
-        pregoes63 INTEGER, max52 DOUBLE, min52 DOUBLE, desde DATE, quebra DATE, bdi VARCHAR)""")
+        pregoes63 INTEGER, max52 DOUBLE, min52 DOUBLE, desde DATE, quebra DATE, bdi VARCHAR, evento VARCHAR,
+        salto DATE, salto_var DOUBLE)""")
+    con.execute("CREATE OR REPLACE TABLE b3_parado (cd_cvm INTEGER, ticker VARCHAR, dt DATE, preco DOUBLE)")
+    con.execute("CREATE OR REPLACE TABLE b3_evento (cd_cvm INTEGER, ticker VARCHAR, dt DATE, evento VARCHAR, razao DOUBLE)")
     con.execute("CREATE OR REPLACE TABLE b3_fechamento (cd_cvm INTEGER, ticker VARCHAR, dt DATE, preco DOUBLE, volume DOUBLE)")
     con.execute("""CREATE OR REPLACE TABLE b3_confere (cd_cvm INTEGER, ticker VARCHAR, dt_cvm DATE, px_cvm DOUBLE,
         dt_b3 DATE, px_b3 DOUBLE, dif DOUBLE)""")
@@ -162,27 +167,32 @@ def b3_cotacoes(con: duckdb.DuckDBPyConnection, glob: str | None = None) -> int:
         fim = pregoes[-1] if pregoes else None
         # Papel da companhia = mesma raiz (qualquer versão do formulário cadastral) e mesmo sufixo de um código vigente.
         rows = con.execute(f"""
-            SELECT t.cd_cvm, t.ticker, t.classe, d.dt, d.fechamento, d.maxima, d.minima, d.quantidade, d.volume, d.bdi
+            SELECT t.cd_cvm, t.ticker, t.classe, d.dt, d.fechamento, d.maxima, d.minima, d.quantidade, d.volume, d.bdi, d.especi
             FROM '{glob}' d JOIN raiz r ON r.raiz = substr(d.ticker, 1, 4)
             JOIN empresa_ticker t ON t.cd_cvm = r.cd_cvm AND substr(t.ticker, 5) = substr(d.ticker, 5)
             WHERE regexp_matches(d.ticker, '{TICKER}')
             ORDER BY t.cd_cvm, t.ticker, d.dt
         """).fetchall()
         series: dict[tuple, dict] = {}
-        for cd, tk, cl, d, px, hi, lo, qt, vol, bdi in rows:
+        for cd, tk, cl, d, px, hi, lo, qt, vol, bdi, esp in rows:
             # código antigo e novo no mesmo dia não acontece; por garantia, fica o registro de maior volume
             day = series.setdefault((cd, tk, cl), {})
             if d not in day or vol > day[d][5]:
-                day[d] = (d, px, hi, lo, qt, vol, bdi)
+                day[d] = (d, px, hi, lo, qt, vol, bdi, esp)
         cvm = {(cd, tk): (d, px) for cd, tk, d, px in con.execute("SELECT cd_cvm, ticker, dt, preco FROM cotacao_cvm").fetchall()}
-        out, daily, confere = [], [], []
+        out, daily, confere, parado, marcados = [], [], [], [], []
         for (cd, tk, cl), day in series.items():
             pts = [day[d] for d in sorted(day)]
             r = b3.resumo(pts, pregoes)
-            if not r or (fim - r["dt"]).days > B3_STALE_DAYS:
+            if not r:
+                continue
+            marcados += [(cd, tk, d, letras, razao) for d, letras, razao in r["eventos"]]
+            if (fim - r["dt"]).days > B3_STALE_DAYS:
+                parado.append((cd, tk, r["dt"], r["px"]))
                 continue
             out.append((cd, tk, cl, r["dt"], r["px"], r["px_ant"], r["dt_ant"], r["media90"], r["dias90"], r["giro21"], r["giro63"],
-                        r["dias63"], r["pregoes63"], r["max52"], r["min52"], r["desde"], r["quebra"], pts[-1][6]))
+                        r["dias63"], r["pregoes63"], r["max52"], r["min52"], r["desde"], r["quebra"], pts[-1][6],
+                        r["evento"], r["salto"], r["salto_var"]))
             daily += [(cd, tk, pt[0], pt[1], pt[5]) for pt in pts]
             ref = cvm.get((cd, tk))
             if ref and ref[1] and ref[1] > 0:
@@ -196,10 +206,14 @@ def b3_cotacoes(con: duckdb.DuckDBPyConnection, glob: str | None = None) -> int:
         if len(confere) >= B3_TRAVA_PARES and perto < B3_TRAVA_MIN * len(confere):
             log(f"mercado: ATENÇÃO, o fechamento da B3 só confere com as carteiras de fundos em {perto} de {len(confere)} papéis; "
                 "o arquivo parece fora do leiaute esperado. As cotações da B3 ficam fora desta rodada e a base segue com o fim de mês da CVM.")
-            out, daily, confere = [], [], []
+            out, daily, confere, parado, marcados = [], [], [], [], []
+        if marcados:
+            con.executemany("INSERT INTO b3_evento VALUES (?, ?, ?, ?, ?)", marcados)
         if out:
-            con.executemany("INSERT INTO b3_resumo VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", out)
+            con.executemany("INSERT INTO b3_resumo VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", out)
             _bulk(con, "b3_fechamento", daily)
+        if parado:
+            con.executemany("INSERT INTO b3_parado VALUES (?, ?, ?, ?)", parado)
         if confere:
             con.executemany("INSERT INTO b3_confere VALUES (?, ?, ?, ?, ?, ?, ?)", confere)
     con.execute("""

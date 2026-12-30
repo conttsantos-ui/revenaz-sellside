@@ -52,14 +52,18 @@ const ORIGEM = { live: 'último negócio do dia, com atraso de 15 minutos (Googl
   manual: 'digitada por quem usa o terminal', misto: 'parte do dia, parte de fechamento' };
 /**
  * Cotação em uso de cada código da companhia, com variação do dia quando as cotações do dia estão ligadas e, quando a
- * base traz o arquivo da B3, a média de 90 dias, o giro médio diário (R$ milhões) e a faixa de 52 semanas.
+ * base traz o arquivo da B3, a média de 90 dias, o giro médio diário (R$ milhões) e a faixa de 52 semanas. Evento que
+ * muda a base das ações (média e faixa contam dele em diante) e variação extrema sem evento vêm junto, para o texto avisar.
  */
+const EVENTO_B3 = { G: 'grupamento', B: 'bonificação ou desdobramento', BG: 'bonificação e grupamento' };
 const cotacaoDe = (e) => {
   const out = e.tks.map((tk) => {
     const q = S.quote(e, tk), d = S.dayChange(tk), st = e.b3s?.get(tk);
     return q ? compact({ codigo: tk, preco: q.px, data: q.dt, origem: ORIGEM[q.src], variacao_no_dia_pct: pc(d),
       media_90_dias: st?.media90, giro_medio_diario: st && F.ok(st.giro) ? r1(st.giro / 1e6) : null, maxima_52_semanas: st?.max52, minima_52_semanas: st?.min52,
-      pregoes_com_negocio_em_63: st?.dias63 }) : null;
+      pregoes_com_negocio_em_63: st?.dias63,
+      media_e_faixa_contam_desde: st?.quebra || null, evento_marcado_pela_b3: st?.quebra ? (EVENTO_B3[st.evento] || 'evento societário') : null,
+      variacao_extrema_sem_evento: st?.salto && F.ok(st.saltoVar) ? { data: st.salto, variacao_pct: r1(st.saltoVar * 100) } : null }) : null;
   }).filter(Boolean);
   return out.length ? out : null;
 };

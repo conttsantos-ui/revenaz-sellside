@@ -7,7 +7,8 @@ from datetime import date as D
 
 import pytest
 
-from pipeline.acoes import Count, Eps, event_start, pick_fre, price_basis, resolve, split_factor
+from pipeline.acoes import (Count, Eps, count_on, count_reflects, describe_stale, event_start, mark_window, marked_basis, pick_fre,
+                            price_basis, resolve, split_factor)
 
 HOJE = D(2026, 12, 29)
 JAN = D(2026, 1, 1)
@@ -271,3 +272,81 @@ def test_frase_de_cada_estado_da_contagem():
     for estado in ("liquido", "cancelada", "fre_posterior", "fre_pendente", "dem_posterior", "dem_incoerente", "so_fre"):
         nivel, texto = describe(estado, "FRE", 5_000_000, 100_000, D(2026, 9, 30), 4_900_000, D(2026, 6, 30), None, None)
         assert nivel in ("ok", "nota") and texto.endswith(".") and "5.000.000" in texto
+
+
+def test_base_da_cotacao_pela_marca_da_bolsa():
+    # Sequoia: a B3 marcou o grupamento em 03/11/2026, mas o formulário de referência traz a aprovação de 10/11 (a de
+    # uma alteração posterior). Procurar o salto só depois de 10/11 dava a cotação de dezembro por anterior ao evento
+    # e multiplicava R$ 5,00 por 6,4 bilhões de ações: R$ 31,9 bilhões em vez de R$ 214 milhões.
+    diaria = [(D(2026, 10, 30), 0.04), (D(2026, 11, 3), 4.09), (D(2026, 11, 10), 12.30), (D(2026, 12, 29), 5.00)]
+    assert price_basis(diaria, D(2026, 11, 10), 148.7) == "antes"            # a regra antiga, sozinha, errava
+    marca = [(D(2026, 11, 3), "G", 102.25)]
+    desde = mark_window("FRE", D(2026, 11, 10), D(2026, 9, 30))
+    assert desde == D(2026, 7, 2)
+    assert marked_basis(marca, 148.7, desde, D(2026, 12, 29)) == "depois"
+    # cotação de antes do pregão marcado (carteira de fundos de outubro): ainda é a base antiga
+    assert marked_basis(marca, 148.7, desde, D(2026, 10, 30)) == "antes"
+    # a marca precisa ser do sentido da mudança: bonificação não explica uma contagem que caiu
+    assert marked_basis([(D(2026, 11, 3), "B", 0.5)], 148.7, desde, D(2026, 12, 29)) is None
+    # evento antigo, fora da janela, ou variação que não é de grupamento: quem decide é a série de preços
+    assert marked_basis([(D(2026, 3, 2), "G", 10.0)], 148.7, desde, D(2026, 12, 29)) is None
+    assert marked_basis(marca, 1.2, desde, D(2026, 12, 29)) is None
+    assert marked_basis([], 148.7, desde, D(2026, 12, 29)) is None
+    # desdobramento: a contagem subiu, a marca é de bonificação ou desdobramento
+    assert marked_basis([(D(2026, 4, 29), "B", 0.198)], 0.2, None, D(2026, 12, 29)) == "depois"
+    # contagem que veio do balanço: a janela começa no último balanço que ainda mostrava a anterior
+    assert mark_window("DEM", D(2026, 6, 30), D(2021, 12, 15)) == D(2026, 4, 1)
+    assert mark_window("DEM", None, D(2021, 12, 15)) is None
+
+
+def test_contagem_anterior_a_evento_marcado_pela_bolsa():
+    # FASA: grupamento marcado em 24/11/2026 (o preço foi de R$ 0,22 a R$ 6,51) e contagem de 31/03/2026, igual desde 2025.
+    fasa = [(D(2026, 3, 31), 43_862_205), (D(2025, 12, 31), 43_862_205), (D(2025, 9, 30), 43_862_205), (D(2025, 6, 30), 23_804_898)]
+    assert not count_reflects(D(2026, 11, 24), 29.59, 43_862_205, D(2026, 3, 31), fasa)
+    # Recrusul: grupamento marcado em 05/10/2026, capital aprovado em 02/10; o balanço de junho ainda tinha o quádruplo.
+    recrusul = [(D(2026, 9, 30), 31_822_000), (D(2026, 6, 30), 127_290_000), (D(2026, 3, 31), 127_290_000), (D(2025, 12, 31), 31_821_000)]
+    assert count_reflects(D(2026, 10, 5), 3.8, 31_822_294, D(2026, 10, 2), recrusul)
+    # ... e o desdobramento de março, desfeito pelo grupamento de outubro: a contagem voltou ao número de partida,
+    # mas os balanços do meio registraram a mudança
+    assert count_reflects(D(2026, 3, 3), 1 / 3.4, 31_822_294, D(2026, 10, 2), recrusul)
+    # contagem de data posterior ao evento, sem balanço anterior para comparar: vale a data
+    assert count_reflects(D(2026, 8, 28), 21.2, 2_709_837, D(2026, 9, 30), [(D(2026, 9, 30), 2_709_837)])
+    # contagem de data posterior, mas idêntica à de antes do evento: a companhia repetiu o número antigo
+    repetida = [(D(2026, 9, 30), 43_862_205), (D(2026, 6, 30), 43_862_205)]
+    assert not count_reflects(D(2026, 8, 3), 30.0, 43_862_205, D(2026, 9, 30), repetida)
+    # reestruturação: grupamento de 10 para 1 junto com aumento de capital; a proporção não fecha, mas a mudança está lá
+    assert count_reflects(D(2026, 8, 3), 10.0, 40_000_000, D(2026, 7, 15), [(D(2026, 6, 30), 100_000_000)])
+    # bonificação pequena e dividendo não mudam a conta a ponto de bloquear
+    assert count_reflects(D(2026, 1, 6), 0.78, 179_393_939, D(2025, 9, 30), [(D(2025, 9, 30), 179_393_939)])
+    # balanço velho demais não serve de prova
+    assert not count_reflects(D(2026, 11, 24), 29.59, 1_462_073, D(2026, 3, 31), [(D(2024, 12, 31), 43_862_205)])
+    nivel, frase = describe_stale(43_862_205, D(2026, 3, 31), D(2026, 11, 24), 29.59)
+    assert nivel == "atencao" and "A B3 marcou grupamento das ações em 24/11/2026" in frase
+    assert "29,6 vezes acima" in frase and "43.862.205 em 31/03/2026" in frase
+    assert "bonificação ou desdobramento" in describe_stale(1e6, D(2026, 3, 31), D(2026, 4, 29), 0.198)[1]
+    assert "5,1 vezes abaixo" in describe_stale(1e6, D(2026, 3, 31), D(2026, 4, 29), 0.198)[1]
+
+
+def test_contagem_de_acoes_na_data_das_carteiras_de_fundos():
+    # As posições de fundos são de 31/05/2026. Divididas pela contagem de hoje, as do Grupo Toky somavam 836% do capital.
+    maio = D(2026, 5, 31)
+    # Grupo Toky: dois grupamentos depois de maio; vale o balanço de março, que vem em milhares
+    toky = [(D(2026, 9, 30), 2_709), (D(2026, 6, 30), 54_197), (D(2026, 3, 31), 216_786), (D(2025, 12, 31), 216_786)]
+    assert count_on(maio, [(D(2026, 6, 5), 3.43), (D(2026, 8, 28), 21.15)], 2_709_837, toky) == (D(2026, 3, 31), 216_786_000)
+    # Lupatech: o balanço de junho já trazia a contagem nova, mesmo anterior ao pregão marcado (14/08): vale o de março
+    lupatech = [(D(2026, 9, 30), 4_731_810), (D(2026, 6, 30), 4_731_810), (D(2026, 3, 31), 47_318_103)]
+    assert count_on(maio, [(D(2026, 8, 14), 9.82)], 4_760_268, lupatech) == (D(2026, 3, 31), 47_318_103)
+    # Orizon: desdobramento em agosto; o balanço de junho, em milhares, está mais perto de maio que o de março
+    orizon = [(D(2026, 9, 30), 549_296_404), (D(2026, 6, 30), 137_324), (D(2026, 3, 31), 96_127)]
+    assert count_on(maio, [(D(2026, 8, 11), 0.24)], 549_296_404, orizon) == (D(2026, 6, 30), 137_324_000)
+    # Recrusul: o desdobramento de março é anterior às carteiras; só o grupamento de outubro muda a base
+    recrusul = [(D(2026, 9, 30), 31_822), (D(2026, 6, 30), 127_290), (D(2026, 3, 31), 127_290), (D(2025, 12, 31), 31_821)]
+    assert count_on(maio, [(D(2026, 3, 3), 0.29), (D(2026, 10, 5), 3.8)], 31_822_294, recrusul) == (D(2026, 6, 30), 127_290_000)
+    # Azevedo & Travassos: grupamento de 20 para 1 com a contagem caindo só 5,3 vezes (o capital mudou junto): em branco
+    azevedo = [(D(2026, 9, 30), 111_225_217), (D(2026, 6, 30), 111_225_145), (D(2026, 3, 31), 592_755_600), (D(2025, 12, 31), 592_755_600)]
+    assert count_on(maio, [(D(2026, 6, 26), 19.2)], 111_225_217, azevedo) is None
+    # sem evento depois das carteiras, sem contagem de hoje para conferir, ou balanço longe demais: nada a trocar
+    assert count_on(maio, [(D(2026, 3, 3), 0.29)], 31_822_294, recrusul) is None
+    assert count_on(maio, [(D(2026, 11, 24), 29.59)], None, [(D(2026, 3, 31), 43_862_205)]) is None
+    assert count_on(maio, [(D(2026, 8, 14), 9.82)], 4_760_268, [(D(2025, 9, 30), 47_318_103)]) is None
+

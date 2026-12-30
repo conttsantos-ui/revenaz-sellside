@@ -12,7 +12,7 @@ from datetime import timedelta
 import duckdb
 import pytest
 
-from pipeline import auditoria, b3, mercado
+from pipeline import auditoria, b3, export, mercado
 
 
 def linha(dia: D, ticker: str, fech: float, *, bdi="02", merc="010", nome="EMPRESA", espec="ON      NM", maxi=None, mini=None,
@@ -179,16 +179,87 @@ def test_arquivo_curto_nao_inventa_giro_de_63_pregoes():
     assert r["giro63"] is None and r["giro21"] == pytest.approx(10_000) and r["pregoes63"] == len(dias)
 
 
-def test_grupamento_corta_a_media_e_a_faixa():
+def marcada(pts: list[tuple], desde: D, ate: D, especi: str) -> list[tuple]:
+    """Põe CODBDI e especificação nos pontos; entre ``desde`` e ``ate`` a especificação leva a marca de evento."""
+    return [(*p, "02", especi if desde <= p[0] <= ate else "ON      NM") for p in pts]
+
+
+@pytest.mark.parametrize("especi, letras", [
+    ("ON  EG  NM", "G"), ("PN  EDJ N2", "DJ"), ("UNT EB  N2", "B"), ("ON  EBG", "BG"), ("ON      NM", ""), ("ON", ""),
+    ("PNA P   N2", ""), ("PN *P", ""), ("ON  ATZ", ""), ("UNT/    N2", ""), (None, ""),
+])
+def test_marca_de_evento_na_especificacao(especi, letras):
+    assert b3.marca(especi) == letras
+
+
+def test_grupamento_marcado_pela_b3_corta_a_media_e_a_faixa():
     dias = pregoes(D(2026, 1, 2), FIM)
     corte = D(2026, 11, 16)
     pts = serie([d for d in dias if d < corte], px=1.0, qt=50_000) + serie([d for d in dias if d >= corte], px=10.0, qt=5_000)
-    r = b3.resumo(pts, dias)
-    assert r["quebra"] == corte and r["px"] == 10.0
+    # a marca fica por alguns pregões: o evento é o primeiro dia dela, não cada dia marcado
+    r = b3.resumo(marcada(pts, corte, corte + timedelta(days=10), "ON  EG  NM"), dias)
+    assert (r["quebra"], r["evento"], r["px"]) == (corte, "G", 10.0) and r["salto"] is None
+    # a lista de eventos guarda a data, as letras e o salto do preço: é o que confere a quantidade de ações
+    assert r["eventos"] == [(corte, "G", pytest.approx(10.0))]
     assert r["media90"] == pytest.approx(10.0) and r["dias90"] == len([d for d in dias if d >= corte])
     assert (r["max52"], r["min52"], r["desde"]) == (pytest.approx(10.2), pytest.approx(9.8), corte)
     # o giro é em reais: não depende da base das ações
     assert r["giro63"] == pytest.approx(50_000)
+
+
+def test_bonificacao_pequena_tambem_muda_a_base():
+    dias = pregoes(D(2026, 1, 2), FIM)
+    corte = D(2026, 12, 1)
+    pts = serie([d for d in dias if d < corte], px=11.0) + serie([d for d in dias if d >= corte], px=10.0)   # 10% em ações
+    r = b3.resumo(marcada(pts, corte, corte + timedelta(days=7), "PN  EB  N1"), dias)
+    assert (r["quebra"], r["evento"]) == (corte, "B") and r["media90"] == pytest.approx(10.0) and r["desde"] == corte
+
+
+def test_queda_de_mercado_sem_marca_fica_na_media():
+    """26/10/2026 no arquivo real: dezenas de papéis caíram 40% a 60% num pregão, sem evento societário."""
+    dias = pregoes(D(2026, 1, 2), FIM)
+    queda = D(2026, 10, 26)
+    pts = serie([d for d in dias if d < queda], px=50.0, qt=1_000) + serie([d for d in dias if d >= queda], px=30.0, qt=1_000)
+    for entrada in (pts, marcada(pts, D(2099, 1, 1), D(2099, 1, 1), "")):       # sem especificação ou sem marca
+        r = b3.resumo(entrada, dias)
+        assert r["quebra"] is None and r["evento"] is None
+        assert r["salto"] == queda and r["salto_var"] == pytest.approx(-0.4)
+        janela = [d for d in dias if d > FIM - timedelta(days=90)]
+        antes = len([d for d in janela if d < queda])
+        assert r["dias90"] == len(janela) and antes > 0
+        assert r["media90"] == pytest.approx((50.0 * antes + 30.0 * (len(janela) - antes)) / len(janela))
+        assert (r["max52"], r["min52"], r["desde"]) == (pytest.approx(51.0), pytest.approx(29.4), dias[0])
+
+
+def test_dividendo_e_queda_durante_a_marca_nao_sao_evento_de_base():
+    dias = pregoes(D(2026, 1, 2), FIM)
+    ex = D(2026, 12, 1)
+    # ex-dividendo e juros: o preço cai, a quantidade de ações é a mesma
+    pts = serie([d for d in dias if d < ex], px=10.0) + serie([d for d in dias if d >= ex], px=9.0)
+    r = b3.resumo(marcada(pts, ex, FIM, "PN  EDJ N2"), dias)
+    assert r["quebra"] is None and r["salto"] is None and r["desde"] == dias[0]
+    # grupamento em 16/11 e, com a marca ainda no registro, queda de 45% em 23/11: um evento e um movimento de mercado
+    g, q = D(2026, 11, 16), D(2026, 11, 23)
+    pts = (serie([d for d in dias if d < g], px=1.0) + serie([d for d in dias if g <= d < q], px=10.0)
+           + serie([d for d in dias if d >= q], px=5.5))
+    r = b3.resumo(marcada(pts, g, q + timedelta(days=3), "ON  EG  NM"), dias)
+    assert (r["quebra"], r["evento"], r["salto"]) == (g, "G", q) and r["salto_var"] == pytest.approx(-0.45)
+    # variação extrema anterior ao evento está fora da janela que sobrou: não é reportada
+    antes = D(2026, 6, 1)
+    pts = (serie([d for d in dias if d < antes], px=4.0) + serie([d for d in dias if antes <= d < g], px=1.0)
+           + serie([d for d in dias if d >= g], px=10.0))
+    r = b3.resumo(marcada(pts, g, g + timedelta(days=5), "ON  EG  NM"), dias)
+    assert r["quebra"] == g and r["salto"] is None and r["salto_var"] is None
+
+
+def test_nome_com_acento_em_utf8_nao_desloca_os_campos(tmp_path):
+    """No arquivo real um nome veio com "Â" em UTF-8 (dois bytes): a linha tem 246 bytes e 245 caracteres."""
+    reg = linha(D(2026, 12, 28), "OCEA3", 12.34, nome="FROTA OCEÂNI")
+    assert len(reg) == 245 and len(reg.encode("utf-8")) == 246
+    # o rodapé do arquivo real traz só o total de registros de cotação
+    rows, trailer, seen = b3.read_cotahist(arquivo(tmp_path / "COTAHIST_A2026.ZIP", [reg], total=1))
+    assert (trailer, seen, b3.read_cotahist.descartados) == (1, 1, 0)
+    assert rows[0][1:3] == ("OCEA3", "FROTA OCEÂNI") and rows[0][8] == pytest.approx(12.34)
 
 
 def test_sem_negocio_nao_ha_resumo():
@@ -282,8 +353,16 @@ def test_veredito_da_cotacao_da_b3():
                                                    "menos de três fundos informam o papel.")
     parada = v("ABCD3", D(2026, 12, 1), 5, FIM, None)
     assert parada[0] == "nota" and "Último negócio na B3 em 01/12/2026" in parada[1]
-    extra = v("ABCD3", FIM, 0, FIM, None, D(2026, 11, 16), "08")[1]
-    assert "16/11/2026" in extra and "recuperação judicial" in extra
+    extra = v("ABCD3", FIM, 0, FIM, None, D(2026, 11, 16), "08", "G")
+    assert extra[0] == "ok" and "A B3 marcou grupamento em 16/11/2026" in extra[1] and "recuperação judicial" in extra[1]
+    assert "bonificação ou desdobramento em 16/11/2026" in v("ABCD3", FIM, 0, FIM, None, D(2026, 11, 16), "02", "B")[1]
+    # BDR de companhia (CODBDI 35) é categoria normal: não há o que dizer da companhia
+    assert "categoria" not in v("ABCD32", FIM, 0, FIM, None, None, "35")[1]
+    # queda forte sem evento marcado: nota enquanto estiver dentro da janela da média de 90 dias
+    queda = v("ABCD3", FIM, 0, FIM, None, None, "02", None, D(2026, 10, 26), -0.396)
+    assert queda[0] == "nota" and "Em 26/10/2026 o fechamento caiu 39,6%" in queda[1] and "junta preços de antes e de depois" in queda[1]
+    antiga = v("ABCD3", FIM, 0, FIM, None, None, "02", None, D(2026, 3, 2), 0.744)
+    assert antiga[0] == "ok" and "Em 02/03/2026 o fechamento subiu 74,4%" in antiga[1] and "movimento de mercado" in antiga[1]
 
 
 def test_base_da_cotacao_usa_a_serie_diaria_quando_o_fechamento_e_da_b3():
@@ -303,6 +382,57 @@ def test_base_da_cotacao_usa_a_serie_diaria_quando_o_fechamento_e_da_b3():
     assert auditoria.price_bases(con) == {}
     # as carteiras de fundos são de fim de mês: a base delas continua a da série mensal
     assert auditoria.price_bases(con, fonte="cvm") == {"GRUP3": "antes"}
+
+
+def test_base_da_cotacao_pela_marca_de_evento_da_b3():
+    con = duckdb.connect()
+    con.execute("CREATE TABLE empresa (cd_cvm INTEGER, acoes_fator DOUBLE, acoes_t0 DATE, acoes_fonte VARCHAR, acoes_alt_dt DATE)")
+    # aprovação informada em 10/11, depois do primeiro pregão na base nova (03/11): caso da Sequoia
+    con.execute("INSERT INTO empresa VALUES (1, 148.7, DATE '2026-11-10', 'FRE', DATE '2026-09-30')")
+    con.execute("CREATE TABLE preco_mensal (cd_cvm INTEGER, ticker VARCHAR, dt DATE, preco DOUBLE, fundos INTEGER)")
+    con.executemany("INSERT INTO preco_mensal VALUES (1, 'GRUP3', ?, ?, 9)", [(D(2026, 8, 31), 0.05), (D(2026, 9, 30), 0.05)])
+    con.execute("CREATE TABLE cotacao (cd_cvm INTEGER, ticker VARCHAR, classe VARCHAR, preco DOUBLE, dt DATE, fundos INTEGER, fonte VARCHAR, giro DOUBLE)")
+    con.execute("INSERT INTO cotacao VALUES (1, 'GRUP3', 'ON', 5.0, DATE '2026-12-28', 9, 'b3', 1000)")
+    con.execute("CREATE TABLE b3_fechamento (cd_cvm INTEGER, ticker VARCHAR, dt DATE, preco DOUBLE, volume DOUBLE)")
+    dias = pregoes(D(2026, 10, 1), FIM)
+    con.executemany("INSERT INTO b3_fechamento VALUES (1, 'GRUP3', ?, ?, 100)", [(d, 0.05 if d < D(2026, 11, 3) else 5.0) for d in dias])
+    # sem a marca, a busca do salto começa na data de aprovação e não o encontra: a cotação passava por anterior ao evento
+    assert auditoria.price_bases(con) == {"GRUP3": "antes"}
+    con.execute("CREATE TABLE b3_evento (cd_cvm INTEGER, ticker VARCHAR, dt DATE, evento VARCHAR, razao DOUBLE)")
+    con.execute("INSERT INTO b3_evento VALUES (1, 'GRUP3', DATE '2026-11-03', 'G', 100.0)")
+    assert auditoria.price_bases(con) == {}
+    # a carteira de fundos de setembro é anterior ao pregão marcado: continua na base antiga
+    assert auditoria.price_bases(con, fonte="cvm") == {"GRUP3": "antes"}
+
+
+def test_participacao_dos_fundos_usa_as_acoes_da_data_das_carteiras():
+    maio = D(2026, 5, 31)
+    con = duckdb.connect()
+    con.execute("CREATE TABLE empresa (cd_cvm INTEGER, acoes_total DOUBLE, acoes_fator DOUBLE, acoes_t0 DATE)")
+    con.execute("INSERT INTO empresa VALUES (1, 2709837, NULL, NULL), (2, 1000000, NULL, NULL), (3, 111225217, NULL, NULL)")
+    con.execute("CREATE TABLE preco_mensal (cd_cvm INTEGER, ticker VARCHAR, dt DATE, preco DOUBLE, fundos INTEGER)")
+    con.execute("INSERT INTO preco_mensal VALUES (1, 'GRUP3', DATE '2026-11-30', 5.0, 9)")
+    con.execute("CREATE TABLE unit (cd_cvm INTEGER, n_on INTEGER, n_pn INTEGER)")
+    con.execute("CREATE TABLE detentor (cd_cvm INTEGER, ticker VARCHAR, cnpj VARCHAR, fundo VARCHAR, qt DOUBLE, vl DOUBLE, dt DATE, "
+                "gestor VARCHAR, cnpj_gestor VARCHAR)")
+    con.executemany("INSERT INTO detentor VALUES (?, ?, ?, ?, ?, 1e6, ?, 'Gestora', '99')", [
+        (1, "GRUP3", "01", "Fundo A", 21_678_600.0, maio),    # 10% das 216,8 milhões de ações de março; 800% das de hoje
+        (2, "SEMV3", "02", "Fundo B", 100_000.0, maio),       # companhia sem evento: vale a contagem de hoje
+        (3, "MIST3", "03", "Fundo C", 5_000_000.0, maio)])    # grupamento com mudança de capital junto: sem contagem conferida
+    con.execute("CREATE TABLE b3_evento (cd_cvm INTEGER, ticker VARCHAR, dt DATE, evento VARCHAR, razao DOUBLE)")
+    con.execute("INSERT INTO b3_evento VALUES (1, 'GRUP3', DATE '2026-06-05', 'G', 3.43), (1, 'GRUP3', DATE '2026-08-28', 'G', 21.15), "
+                "(3, 'MIST3', DATE '2026-06-26', 'G', 19.2)")
+    con.execute("CREATE TABLE acoes_balanco (cd_cvm INTEGER, dt DATE, total DOUBLE)")
+    con.execute("INSERT INTO acoes_balanco VALUES (1, DATE '2026-03-31', 216786), (1, DATE '2026-06-30', 54197), (1, DATE '2026-09-30', 2709), "
+                "(3, DATE '2026-03-31', 592755600), (3, DATE '2026-06-30', 111225145)")
+    _, det = export._market_details(con)
+    assert det[1]["base"] == ["2026-03-31", 216_786_000] and det[1]["pct"] == pytest.approx(10.0) and det[1]["f"][0][4] == pytest.approx(10.0)
+    assert "base" not in det[2] and det[2]["pct"] == pytest.approx(10.0)
+    assert det[3]["base"] == 0 and det[3]["pct"] is None and det[3]["g"][0][3] is None and det[3]["f"][0][4] is None
+    # fundos com mais ações do que a companhia tem: a contagem está errada, e a participação fica em branco
+    con.execute("INSERT INTO detentor VALUES (2, 'SEMV3', '04', 'Fundo D', 2000000.0, 1e6, DATE '2026-05-31', 'Gestora', '99')")
+    _, det = export._market_details(con)
+    assert det[2]["over"] == 1 and det[2]["pct"] is None and det[2]["f"][0][4] is None and "over" not in det[1]
 
 
 def test_numero_de_pacotes_e_sempre_primo():

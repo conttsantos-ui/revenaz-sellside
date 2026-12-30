@@ -123,8 +123,15 @@ B3).
   atraso de cerca de 15 minutos, e as células amarelas aceitam cotação digitada. Tempo real de fato,
   livro de ofertas e negócio a negócio pedem uma fonte licenciada.
 - **Preço ajustado por proventos.** Média de 90 dias, faixa de 52 semanas e gráficos usam o preço
-  negociado em cada dia. Um salto de mais de 60% entre dois fechamentos é tratado como grupamento,
-  desdobramento ou movimento extremo: média e faixa contam só dali em diante, com aviso.
+  negociado em cada dia. Quando a B3 marca grupamento, bonificação ou desdobramento no registro do papel,
+  média e faixa contam só dali em diante, com aviso. Alta de mais de 60% ou queda de mais de 37,5% de um
+  pregão para o outro, sem essa marca, é movimento de mercado: continua na conta e também ganha aviso.
+- **Quantidade de ações depois de grupamento ou desdobramento.** A CVM não publica a data em que o evento
+  chega ao pregão; a B3 marca essa data no registro do papel. O terminal cruza as duas: cotação anterior à
+  marca multiplica a quantidade anterior, cotação posterior multiplica a nova. Se a quantidade informada à
+  CVM ainda é a de antes de um evento já marcado, a companhia fica sem quantidade e sem valor de mercado,
+  com o motivo na aba Conferências. As posições de fundos, que são de meses atrás, são divididas pela
+  quantidade de ações do balanço mais próximo da data delas; sem balanço que confira, ficam sem percentual.
 - **Parecer jurídico.** Os gatilhos da aba Impacto (assembleia e direito de retirada do art. 256 da Lei
   das S.A., notificação ao CADE) são triagem pelos números informados. A lei compara o preço com o
   patrimônio do alvo a preços de mercado e, no CADE, com o faturamento bruto do grupo econômico: o
