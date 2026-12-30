@@ -31,6 +31,7 @@ B3_GLOB = str(config.WAREHOUSE / "b3" / "cotahist_*.parquet")
 B3_STALE_DAYS = 100     # papel sem negócio há mais tempo que isto não tem cotação em uso (mesma régua das carteiras)
 CONFERE_DIAS = 10       # o último negócio até o fim do mês vale para a conferência se for de até tantos dias antes
 FRESH_DAYS = 7          # cotação a até uma semana da mais recente da base conta como atual na receita do valor de mercado
+PRESENCA_MIN = 0.10     # papel com negócio em menos que esta fração dos últimos 63 pregões não tem negociação regular
 # Trava de leitura do arquivo da B3: com pelo menos B3_TRAVA_PARES papéis comparados, B3_TRAVA_MIN deles têm de
 # fechar a até B3_TRAVA_TOL do preço que os fundos informaram à CVM para o mesmo fim de mês.
 B3_TRAVA_PARES, B3_TRAVA_MIN, B3_TRAVA_TOL = 30, 0.8, 0.05
@@ -73,14 +74,23 @@ def unit_comp(text: str | None) -> tuple[int, int] | None:
 def cap_recipe(on, pn, total, treasury, quotes: dict, unit: tuple[int, int] | None = None):
     """Receita do valor de mercado: ``[(código, multiplicador), ...]``; valor = Σ cotação × multiplicador.
 
-    ``quotes`` é ``{código: (classe, fundos, recente)}`` com os códigos que têm cotação; ``recente`` diz
-    se a cotação é do último fechamento disponível. Cada classe de ação é avaliada pela própria cotação,
-    sobre todas as ações emitidas menos as em tesouraria. Faltando cotação recente de uma classe, usa a
-    unit dividida pela sua composição; faltando também, aceita cotações mais antigas e, por fim, aplica
-    a cotação que houver a todas as ações. Fora do primeiro caso o resultado é uma aproximação.
+    ``quotes`` é ``{código: (classe, peso, recente[, rara])}`` com os códigos que têm cotação; ``recente``
+    diz se a cotação é do último fechamento disponível e ``rara`` se o papel não tem negociação regular (ver
+    ``rara``). Cada classe de ação é avaliada pela própria cotação, sobre todas as ações emitidas menos as em
+    tesouraria. Faltando cotação recente de uma classe, usa a unit dividida pela sua composição; faltando
+    também, aceita cotações mais antigas e, por fim, aplica a cotação que houver a todas as ações. Fora do
+    primeiro caso o resultado é uma aproximação.
+
+    Cotação de papel sem negociação regular não é preço de mercado da classe (um lote de cem ações a preço
+    parado avaliaria milhões delas): fica fora da conta sempre que a companhia tem cotação de papel negociado, e
+    a classe segue a regra acima como se não tivesse cotação. Quando as cotações de papel negociado não bastam
+    para a conta (não há nenhuma, ou só a de uma unit sem composição conhecida), as raras entram e o resultado é
+    sempre aproximação.
 
     Devolve ``(receita, aproximado)`` ou None quando não há cotação ou quantidade de ações.
     """
+    quotes = {tk: q for tk, q in quotes.items() if q[0] in ("ON", "PN", "UNT")}
+    firmes = {tk: q for tk, q in quotes.items() if not (len(q) > 3 and q[3])}
     on, pn = on or 0, pn or 0
     total = total or (on + pn)
     if on + pn <= 0:
@@ -96,25 +106,33 @@ def cap_recipe(on, pn, total, treasury, quotes: dict, unit: tuple[int, int] | No
     if treasury and total and 0 < treasury < total:
         out = 1 - treasury / total
 
-    def best(kind: str, fresh_only: bool):
-        found = [(funds or 0, tk) for tk, (k, funds, fresh) in quotes.items() if k == kind and (fresh or not fresh_only)]
-        return max(found)[1] if found else None
+    def solve(pool: dict):
+        def best(kind: str, fresh_only: bool):
+            found = [(q[1] or 0, tk) for tk, q in pool.items() if q[0] == kind and (q[2] or not fresh_only)]
+            return max(found)[1] if found else None
 
-    for fresh_only in (True, False):
-        t_on, t_pn, t_unit = (best(k, fresh_only) for k in ("ON", "PN", "UNT"))
-        exact = fresh_only
-        if pn == 0 and t_on:
-            return [(t_on, on * out)], not exact
-        if on == 0 and t_pn:
-            return [(t_pn, pn * out)], not exact
-        if on and pn and t_on and t_pn:
-            return [(t_on, on * out), (t_pn, pn * out)], not exact
-        if t_unit and unit and sum(unit) > 0:
-            return [(t_unit, (on + pn) * out / sum(unit))], True
-    single = best("ON", False) or best("PN", False)
-    if single:
-        return [(single, (on + pn) * out)], True
-    return None
+        for fresh_only in (True, False):
+            t_on, t_pn, t_unit = (best(k, fresh_only) for k in ("ON", "PN", "UNT"))
+            exact = fresh_only
+            if pn == 0 and t_on:
+                return [(t_on, on * out)], not exact
+            if on == 0 and t_pn:
+                return [(t_pn, pn * out)], not exact
+            if on and pn and t_on and t_pn:
+                return [(t_on, on * out), (t_pn, pn * out)], not exact
+            if t_unit and unit and sum(unit) > 0:
+                return [(t_unit, (on + pn) * out / sum(unit))], True
+        single = best("ON", False) or best("PN", False)
+        if single:
+            return [(single, (on + pn) * out)], True
+        return None
+
+    found = solve(firmes) if firmes else None
+    if found is None and len(firmes) < len(quotes):
+        found = solve(quotes)
+        if found:
+            found = found[0], True
+    return found
 
 
 def peso(fonte: str | None, fundos, giro) -> float:
@@ -124,6 +142,16 @@ def peso(fonte: str | None, fundos, giro) -> float:
     (app/js/store.js, valuation).
     """
     return 1e6 + (giro or 0) if fonte == "b3" else float(fundos or 0)
+
+
+def rara(dias, pregoes) -> bool:
+    """
+    O papel não tem negociação regular? ``dias`` = pregões com negócio entre os últimos ``pregoes`` do mercado
+    (63, ver ``b3.resumo``). Abaixo de ``PRESENCA_MIN`` deles, o fechamento é de negócio isolado: o preço pode
+    ficar meses parado enquanto a classe negociada da companhia se move, e não serve para avaliar a classe
+    inteira (``cap_recipe``). Sem a contagem (base só com fim de mês da CVM) nada é raro.
+    """
+    return bool(pregoes) and dias is not None and dias < PRESENCA_MIN * pregoes
 
 
 def recente(dt, ultimo) -> bool:
@@ -143,7 +171,9 @@ def b3_cotacoes(con: duckdb.DuckDBPyConnection, glob: str | None = None) -> int:
     - ``b3_parado``      códigos com negócio no arquivo, mas não nos últimos 100 dias: data e preço do último
     - ``b3_evento``      grupamentos, bonificações e desdobramentos que a B3 marcou no papel, com o salto do preço
     - ``b3_confere``     o fechamento da B3 no fim do mês contra o preço que os fundos informaram à CVM
-    - ``cotacao``        a cotação em uso, com ``fonte`` ('b3' ou 'cvm') e ``giro`` (R$ por dia, só da B3)
+    - ``cotacao``        a cotação em uso, com ``fonte`` ('b3' ou 'cvm'), ``giro`` (R$ por dia, só da B3) e ``rara``
+                         (papel sem negociação regular: ver ``rara``; o preço de fundos de um papel que o arquivo
+                         da B3 alcança e que não negocia há mais de 100 dias também é raro)
 
     A B3 vale sempre que o papel tem negócio nos últimos 100 dias e o arquivo dela alcança a data da CVM: o
     preço dos fundos é o do último negócio, e a B3 diz de quando ele é. Sem arquivo da B3, ``cotacao`` é a
@@ -161,7 +191,7 @@ def b3_cotacoes(con: duckdb.DuckDBPyConnection, glob: str | None = None) -> int:
     con.execute("CREATE OR REPLACE TABLE b3_fechamento (cd_cvm INTEGER, ticker VARCHAR, dt DATE, preco DOUBLE, volume DOUBLE)")
     con.execute("""CREATE OR REPLACE TABLE b3_confere (cd_cvm INTEGER, ticker VARCHAR, dt_cvm DATE, px_cvm DOUBLE,
         dt_b3 DATE, px_b3 DOUBLE, dif DOUBLE)""")
-    fim = None
+    fim = lido = None
     if _glob.glob(glob):
         pregoes = [r[0] for r in con.execute(f"SELECT DISTINCT dt FROM '{glob}' ORDER BY dt").fetchall()]
         fim = pregoes[-1] if pregoes else None
@@ -207,6 +237,7 @@ def b3_cotacoes(con: duckdb.DuckDBPyConnection, glob: str | None = None) -> int:
             log(f"mercado: ATENÇÃO, o fechamento da B3 só confere com as carteiras de fundos em {perto} de {len(confere)} papéis; "
                 "o arquivo parece fora do leiaute esperado. As cotações da B3 ficam fora desta rodada e a base segue com o fim de mês da CVM.")
             out, daily, confere, parado, marcados = [], [], [], [], []
+        lido = fim if out else None
         if marcados:
             con.executemany("INSERT INTO b3_evento VALUES (?, ?, ?, ?, ?)", marcados)
         if out:
@@ -223,14 +254,16 @@ def b3_cotacoes(con: duckdb.DuckDBPyConnection, glob: str | None = None) -> int:
                    coalesce(b.classe, c.classe) AS classe,
                    b.dt IS NOT NULL AND (c.dt IS NULL OR b.dt >= c.dt OR ?::DATE >= c.dt) AS usa_b3,
                    b.px, b.dt AS dt_b3, c.preco AS px_cvm, c.dt AS dt_cvm, coalesce(c.fundos, 0) AS fundos,
-                   coalesce(b.giro63, b.giro21) AS giro
+                   coalesce(b.giro63, b.giro21) AS giro, b.dias63, b.pregoes63
             FROM b3_resumo b FULL JOIN cotacao_cvm c ON c.cd_cvm = b.cd_cvm AND c.ticker = b.ticker
         )
         SELECT cd_cvm, ticker, classe, CASE WHEN usa_b3 THEN px ELSE px_cvm END AS preco,
                CASE WHEN usa_b3 THEN dt_b3 ELSE dt_cvm END AS dt, fundos,
-               CASE WHEN usa_b3 THEN 'b3' ELSE 'cvm' END AS fonte, CASE WHEN usa_b3 THEN giro END AS giro
+               CASE WHEN usa_b3 THEN 'b3' ELSE 'cvm' END AS fonte, CASE WHEN usa_b3 THEN giro END AS giro,
+               coalesce(CASE WHEN usa_b3 THEN pregoes63 > 0 AND dias63 < ? * pregoes63
+                             ELSE ?::DATE IS NOT NULL AND dt_cvm <= ?::DATE END, false) AS rara
         FROM j
-    """, [fim])
+    """, [fim, PRESENCA_MIN, lido, lido])
     return con.execute("SELECT count(*) FROM cotacao WHERE fonte = 'b3'").fetchone()[0]
 
 

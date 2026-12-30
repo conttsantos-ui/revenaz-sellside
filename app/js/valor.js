@@ -15,14 +15,21 @@ export function classOf(ticker) {
 /**
  * Receita do valor de mercado: { recipe: [[código, multiplicador], ...], approx }; valor em reais = Σ cotação × multiplicador.
  *
- * `quotes` é um Map(código → { kind, weight, fresh }) só com os códigos que têm cotação: `kind` é a classe, `weight`
- * desempata entre códigos da mesma classe (liquidez) e `fresh` diz se a cotação é do último pregão disponível.
- * Cada classe é avaliada pela própria cotação, sobre as ações emitidas menos as em tesouraria. Faltando cotação
- * recente de uma classe, usa a unit dividida pela sua composição (`unit` = [ordinárias, preferenciais] por unit);
- * faltando também, aceita cotações antigas e, por fim, aplica a que houver a todas as ações. Fora do primeiro
- * caso o resultado é aproximação. Devolve null sem cotação ou sem quantidade de ações.
+ * `quotes` é um Map(código → { kind, weight, fresh, thin }) só com os códigos que têm cotação: `kind` é a classe,
+ * `weight` desempata entre códigos da mesma classe (liquidez), `fresh` diz se a cotação é do último pregão disponível
+ * e `thin` se o papel não tem negociação regular. Cada classe é avaliada pela própria cotação, sobre as ações emitidas
+ * menos as em tesouraria. Faltando cotação recente de uma classe, usa a unit dividida pela sua composição (`unit` =
+ * [ordinárias, preferenciais] por unit); faltando também, aceita cotações antigas e, por fim, aplica a que houver a
+ * todas as ações. Fora do primeiro caso o resultado é aproximação.
+ *
+ * Cotação de papel sem negociação regular fica fora da conta sempre que a companhia tem cotação de papel negociado
+ * (a classe segue a regra acima como se não tivesse cotação); quando as de papel negociado não bastam para a conta
+ * (não há nenhuma, ou só a de uma unit sem composição conhecida), as raras entram e o resultado é sempre aproximação.
+ * Devolve null sem cotação ou sem quantidade de ações.
  */
 export function capRecipe(on, pn, total, treasury, quotes, unit) {
+  const shares = [...quotes].filter(([, q]) => q.kind === 'ON' || q.kind === 'PN' || q.kind === 'UNT');
+  const solid = shares.filter(([, q]) => !q.thin);
   on = on || 0;
   pn = pn || 0;
   total = total || (on + pn);
@@ -35,28 +42,35 @@ export function capRecipe(on, pn, total, treasury, quotes, unit) {
   let out = 1;
   if (treasury && total && treasury > 0 && treasury < total) out = 1 - treasury / total;
 
-  const best = (kind, freshOnly) => {
-    let pick = null;
-    for (const [tk, q] of quotes) {
-      if (q.kind !== kind || (freshOnly && !q.fresh)) continue;
-      const w = q.weight || 0;
-      if (!pick || w > pick[1] || (w === pick[1] && tk > pick[0])) pick = [tk, w];
-    }
-    return pick ? pick[0] : null;
-  };
   const perUnit = unit ? (unit[0] || 0) + (unit[1] || 0) : 0;
+  const solve = (pool) => {
+    const best = (kind, freshOnly) => {
+      let pick = null;
+      for (const [tk, q] of pool) {
+        if (q.kind !== kind || (freshOnly && !q.fresh)) continue;
+        const w = q.weight || 0;
+        if (!pick || w > pick[1] || (w === pick[1] && tk > pick[0])) pick = [tk, w];
+      }
+      return pick ? pick[0] : null;
+    };
+    for (const freshOnly of [true, false]) {
+      const tOn = best('ON', freshOnly), tPn = best('PN', freshOnly), tUnit = best('UNT', freshOnly);
+      const approx = !freshOnly;
+      if (pn === 0 && tOn) return { recipe: [[tOn, on * out]], approx };
+      if (on === 0 && tPn) return { recipe: [[tPn, pn * out]], approx };
+      if (on && pn && tOn && tPn) return { recipe: [[tOn, on * out], [tPn, pn * out]], approx };
+      if (tUnit && perUnit > 0) return { recipe: [[tUnit, ((on + pn) * out) / perUnit]], approx: true };
+    }
+    const single = best('ON', false) || best('PN', false);
+    return single ? { recipe: [[single, (on + pn) * out]], approx: true } : null;
+  };
 
-  for (const freshOnly of [true, false]) {
-    const tOn = best('ON', freshOnly), tPn = best('PN', freshOnly), tUnit = best('UNT', freshOnly);
-    const approx = !freshOnly;
-    if (pn === 0 && tOn) return { recipe: [[tOn, on * out]], approx };
-    if (on === 0 && tPn) return { recipe: [[tPn, pn * out]], approx };
-    if (on && pn && tOn && tPn) return { recipe: [[tOn, on * out], [tPn, pn * out]], approx };
-    if (tUnit && perUnit > 0) return { recipe: [[tUnit, ((on + pn) * out) / perUnit]], approx: true };
+  let found = solid.length ? solve(solid) : null;
+  if (!found && solid.length < shares.length) {
+    found = solve(shares);
+    if (found) found.approx = true;
   }
-  const single = best('ON', false) || best('PN', false);
-  if (single) return { recipe: [[single, (on + pn) * out]], approx: true };
-  return null;
+  return found;
 }
 
 /* ------------------------------------------------------------------ planilha de cotações do dia */

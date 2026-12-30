@@ -57,3 +57,44 @@ def test_cap_recipe_cotacao_antiga_e_aproximacao():
 def test_cap_recipe_sem_cotacao_ou_sem_acoes():
     assert mercado.cap_recipe(1000, 0, 1000, 0, {}) is None
     assert mercado.cap_recipe(0, 0, 0, 0, {"ABCD3": ("ON", 10, True)}) is None
+
+
+def test_papel_sem_negociacao_regular():
+    # menos de 10% dos últimos 63 pregões: até 6 dias com negócio
+    assert mercado.rara(0, 63) and mercado.rara(1, 63) and mercado.rara(6, 63) and not mercado.rara(7, 63)
+    assert not mercado.rara(None, 63) and not mercado.rara(0, 0) and not mercado.rara(3, None)   # sem contagem, nada é raro
+    assert mercado.rara(1, 20) and not mercado.rara(2, 20)                                       # janela curta: a régua é proporcional
+
+
+def test_cap_recipe_cotacao_rara_fica_fora_quando_ha_classe_negociada():
+    # 100 ações ordinárias a R$ 30 num único pregão não avaliam as 152 milhões da classe: vale a preferencial, que negocia todo dia
+    quotes = {"SHUL3": ("ON", 1e6 + 48, False, True), "SHUL4": ("PN", 1e6 + 3e6, True, False)}
+    assert mercado.cap_recipe(152_692_764, 204_682_016, 357_374_780, 0, quotes) == ([("SHUL4", 357_374_780)], True)
+    quotes["SHUL3"] = ("ON", 1e6 + 48, True, True)          # nem que o negócio isolado seja de ontem
+    assert mercado.cap_recipe(152_692_764, 204_682_016, 357_374_780, 0, quotes) == ([("SHUL4", 357_374_780)], True)
+    quotes["SHUL3"] = ("ON", 1e6 + 48, True, False)         # com negociação regular, cada classe pela própria cotação
+    assert mercado.cap_recipe(100, 200, 300, 0, quotes) == ([("SHUL3", 100), ("SHUL4", 200)], False)
+    quotes["SHUL3"] = ("ON", 1e6 + 48, True)                # a marca é opcional: quem não a passa não muda de resultado
+    assert mercado.cap_recipe(100, 200, 300, 0, quotes) == ([("SHUL3", 100), ("SHUL4", 200)], False)
+
+
+def test_cap_recipe_so_com_cotacao_rara_usa_a_que_ha_e_marca_aproximacao():
+    assert mercado.cap_recipe(1000, 0, 1000, 0, {"FIGE3": ("ON", 1e6, True, True)}) == ([("FIGE3", 1000)], True)
+    quotes = {"JOPA3": ("ON", 1e6 + 300, False, True), "JOPA4": ("PN", 1e6 + 170, True, True)}
+    assert mercado.cap_recipe(600, 400, 1000, 0, quotes) == ([("JOPA3", 600), ("JOPA4", 400)], True)
+
+
+def test_cap_recipe_rara_de_classe_que_tem_outro_codigo_nao_muda_nada():
+    # a preferencial B quase não negocia (e teria o maior peso), mas a classe tem a preferencial A: receita exata
+    quotes = {"RPAD3": ("ON", 1e6 + 384, True, False), "RPAD5": ("PN", 1e6 + 3843, True, False), "RPAD6": ("PN", 9e9, True, True)}
+    assert mercado.cap_recipe(460, 387, 847, 0, quotes) == ([("RPAD3", 460), ("RPAD5", 387)], False)
+
+
+def test_cap_recipe_unit_negociada_com_classes_raras():
+    quotes = {"ABCD11": ("UNT", 1e6 + 5e6, True, False), "ABCD3": ("ON", 1e6 + 10, True, True), "ABCD4": ("PN", 1e6 + 20, True, True)}
+    assert mercado.cap_recipe(500, 1000, 1500, 0, quotes, unit=(1, 2)) == ([("ABCD11", 500)], True)
+    # sem a composição da unit não há como dividir a cotação dela: entram as raras, e o resultado é aproximação
+    assert mercado.cap_recipe(500, 1000, 1500, 0, quotes) == ([("ABCD3", 500), ("ABCD4", 1000)], True)
+    # e, sem cotação de papel negociado que sirva nem rara, não há conta
+    assert mercado.cap_recipe(500, 1000, 1500, 0, {"ABCD11": ("UNT", 1e6, True, False)}) is None
+

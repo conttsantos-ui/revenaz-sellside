@@ -163,9 +163,10 @@ def export_empresas(con) -> dict:
 def _add_quotes(con, data: dict) -> int:
     """Acrescenta a cada companhia as cotações (``cot``), a composição da unit (``un``) e a receita do valor de mercado.
 
-    ``cot``  = [[código, classe, cotação, data, fundos, base, fonte], ...]; ``base`` = 1 quando a cotação é anterior
-               a um grupamento ou desdobramento que a contagem de ações já reflete (ver ``acoes.price_basis``);
-               ``fonte`` = 'b3' (fechamento oficial do pregão) ou 'cvm' (fim de mês, carteiras de fundos)
+    ``cot``  = [[código, classe, cotação, data, fundos, base, fonte, rara], ...]; ``base`` = 1 quando a cotação é
+               anterior a um grupamento ou desdobramento que a contagem de ações já reflete (ver
+               ``acoes.price_basis``); ``fonte`` = 'b3' (fechamento oficial do pregão) ou 'cvm' (fim de mês,
+               carteiras de fundos); ``rara`` = 1 quando o papel não tem negociação regular (``mercado.rara``)
     ``b3``   = [[código, média de 90 dias, pregões na média, giro médio de 21 pregões, de 63 pregões, dias com
                negócio nos 63, pregões contados, máxima de 52 semanas, mínima, desde quando, data do evento que
                reinicia média e faixa, fechamento anterior, data dele, CODBDI, letras do evento, data da última
@@ -186,12 +187,14 @@ def _add_quotes(con, data: dict) -> int:
     old_basis = auditoria.price_bases(con)
     last = None
     if has(con, "cotacao"):
-        sourced = "fonte" in auditoria._columns(con, "cotacao")
-        for cd, tk, cl, px, d, nf, fonte, giro in con.execute(
-                "SELECT cd_cvm, ticker, classe, preco, dt, fundos, fonte, giro FROM cotacao "
+        cols = auditoria._columns(con, "cotacao")
+        sourced = "fonte" in cols
+        rara = "rara" if "rara" in cols else "false"
+        for cd, tk, cl, px, d, nf, fonte, giro, thin in con.execute(
+                f"SELECT cd_cvm, ticker, classe, preco, dt, fundos, fonte, giro, {rara} FROM cotacao "
                 "ORDER BY cd_cvm, fonte = 'b3' DESC, giro DESC NULLS LAST, fundos DESC, ticker" if sourced else
-                "SELECT cd_cvm, ticker, classe, preco, dt, fundos, 'cvm', NULL FROM cotacao ORDER BY cd_cvm, fundos DESC, ticker").fetchall():
-            quotes[cd].append([tk, cl, round(px, 4), d.isoformat(), nf, 1 if tk in old_basis else 0, fonte])
+                "SELECT cd_cvm, ticker, classe, preco, dt, fundos, 'cvm', NULL, false FROM cotacao ORDER BY cd_cvm, fundos DESC, ticker").fetchall():
+            quotes[cd].append([tk, cl, round(px, 4), d.isoformat(), nf, 1 if tk in old_basis else 0, fonte, 1 if thin else 0])
             weigh[tk] = (mercado.peso(fonte, nf, giro), d)
             last = d if last is None or d > last else last
         units = {cd: (a, b) for cd, a, b in con.execute("SELECT cd_cvm, n_on, n_pn FROM unit").fetchall()}
@@ -213,7 +216,8 @@ def _add_quotes(con, data: dict) -> int:
         recipe = None
         if q:
             recipe = mercado.cap_recipe(row[col["q_on"]], row[col["q_pn"]], row[col["acoes"]], row[col["tes"]],
-                                        {t[0]: (t[1], weigh[t[0]][0], mercado.recente(weigh[t[0]][1], last)) for t in q}, units.get(cd))
+                                        {t[0]: (t[1], weigh[t[0]][0], mercado.recente(weigh[t[0]][1], last), bool(t[7])) for t in q},
+                                        units.get(cd))
         priced += recipe is not None
         row += [q, list(units[cd]) if cd in units else None,
                 [[t, round(m)] for t, m in recipe[0]] if recipe else None,

@@ -61,7 +61,7 @@ const cotacaoDe = (e) => {
     const q = S.quote(e, tk), d = S.dayChange(tk), st = e.b3s?.get(tk);
     return q ? compact({ codigo: tk, preco: q.px, data: q.dt, origem: ORIGEM[q.src], variacao_no_dia_pct: pc(d),
       media_90_dias: st?.media90, giro_medio_diario: st && F.ok(st.giro) ? r1(st.giro / 1e6) : null, maxima_52_semanas: st?.max52, minima_52_semanas: st?.min52,
-      pregoes_com_negocio_em_63: st?.dias63,
+      pregoes_com_negocio_em_63: st?.dias63, sem_negociacao_regular: q.thin ? true : null,
       media_e_faixa_contam_desde: st?.quebra || null, evento_marcado_pela_b3: st?.quebra ? (EVENTO_B3[st.evento] || 'evento societário') : null,
       variacao_extrema_sem_evento: st?.salto && F.ok(st.saltoVar) ? { data: st.salto, variacao_pct: r1(st.saltoVar * 100) } : null }) : null;
   }).filter(Boolean);
@@ -138,7 +138,8 @@ export async function buildTools(ctx, trace) {
       return compact({ ...linha(e), razao_social: e.razao, cnpj: e.cnpj, uf: e.uf, controle: cad.controle ? F.title(cad.controle) : null,
         atividade: cad.atividade ? String(cad.atividade).slice(0, 320) : null, empregados: e.emp, free_float_pct: e.ff,
         caixa: mi(e.cx), divida_bruta: geral ? mi(e.db) : null, patrimonio_liquido: mi(e.pl), capex: mi(e.capex), fluxo_de_caixa_operacional: mi(e.fco),
-        data_da_cotacao: e.v?.dt, origem_da_cotacao: ORIGEM[e.v?.src] || null, cotacao: cotacaoDe(e), historico_anual: historico, principais_acionistas: acionistas, anuncios_recentes: anuncios, unidade: 'R$ milhões' });
+        data_da_cotacao: e.v?.dt, origem_da_cotacao: ORIGEM[e.v?.src] || null, valor_de_mercado_aproximado: e.v?.approx ? true : null,
+        papel_fora_do_valor_de_mercado_por_falta_de_negociacao: e.v?.thinOut?.length ? e.v.thinOut : null, cotacao: cotacaoDe(e), historico_anual: historico, principais_acionistas: acionistas, anuncios_recentes: anuncios, unidade: 'R$ milhões' });
     },
   });
 

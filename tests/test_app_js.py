@@ -69,7 +69,7 @@ def test_planilha_exportada_abre_como_xlsx(tmp_path):
 # ---------------------------------------------------------------- cotações do dia e valor de mercado (valor.js, store.js)
 
 def _casos_de_receita(n=400, seed=7):
-    """Casos sorteados (com semente fixa) cobrindo uma e duas classes, unit, tesouraria, classe residual e cotação antiga."""
+    """Casos sorteados (com semente fixa): uma e duas classes, unit, tesouraria, classe residual, cotação antiga e papel sem negociação regular."""
     import random
     rnd = random.Random(seed)
     casos = []
@@ -80,7 +80,7 @@ def _casos_de_receita(n=400, seed=7):
         tes = rnd.choice([0, 0, 100, 50_000, 5_000_000])
         cotacoes = {}
         for tk in rnd.sample(["ABCD3", "ABCD4", "ABCD5", "ABCD6", "ABCD11", "ABCD34"], rnd.randint(0, 4)):
-            cotacoes[tk] = (rnd.choice([0, 3, 3, 40]), rnd.random() < 0.7)
+            cotacoes[tk] = (rnd.choice([0, 3, 3, 40]), rnd.random() < 0.7, rnd.random() < 0.3)
         unit = rnd.choice([None, None, (1, 4), (1, 2), (0, 0)])
         casos.append({"on": on, "pn": pn, "total": total, "tes": tes, "cot": cotacoes, "unit": unit})
     return casos
@@ -91,14 +91,14 @@ def test_receita_do_valor_de_mercado_igual_a_do_pipeline():
     casos = _casos_de_receita()
     esperado = []
     for c in casos:
-        quotes = {tk: (mercado.classe(tk), fundos, recente) for tk, (fundos, recente) in c["cot"].items()}
+        quotes = {tk: (mercado.classe(tk), fundos, recente, rara) for tk, (fundos, recente, rara) in c["cot"].items()}
         r = mercado.cap_recipe(c["on"], c["pn"], c["total"], c["tes"], quotes, unit=tuple(c["unit"]) if c["unit"] else None)
         esperado.append(None if r is None else {"recipe": [[tk, mult] for tk, mult in r[0]], "approx": bool(r[1])})
     js = json.loads(node(
         "import { classOf, capRecipe } from './valor.js';"
         "const casos = JSON.parse(process.argv[1]);"
         "console.log(JSON.stringify(casos.map((c) => {"
-        "  const quotes = new Map(Object.entries(c.cot).map(([tk, [fundos, recente]]) => [tk, { kind: classOf(tk), weight: fundos, fresh: recente }]));"
+        "  const quotes = new Map(Object.entries(c.cot).map(([tk, [fundos, recente, rara]]) => [tk, { kind: classOf(tk), weight: fundos, fresh: recente, thin: rara }]));"
         "  return capRecipe(c.on, c.pn, c.total, c.tes, quotes, c.unit);"
         "})));", json.dumps(casos)))
     assert len(js) == len(esperado)
@@ -212,6 +212,30 @@ def test_valor_de_mercado_troca_de_cotacao_na_ordem_certa():
     assert digitada["src"] == "manual" and digitada["manual"] and digitada["px"] == 7 and digitada["base"] == 9
     assert digitada["cap"] == pytest.approx((11 * 1000 + 7 * 3000) * fora / 1e3)
     assert de_volta == cvm
+
+
+def test_papel_sem_negociacao_regular_fica_fora_do_valor_de_mercado():
+    """Um lote isolado de ordinárias a R$ 30 não avalia a classe: vale a preferencial, até alguém digitar outro preço (cot[7] = 1)."""
+    got = json.loads(node(
+        "import * as S from './store.js';"
+        "const e = { tks: ['SHUL4', 'SHUL3'], tpl: 'g', q_on: 1000, q_pn: 3000, acoes: 4000, tes: 0, dl: 0, mino: 0, ebitda: 20, rec: 100, ebit: 10, llc: 8, plc: 40,"
+        "  cot: [['SHUL4', 'PN', 4, '2026-12-29', 16, 0, 'b3', 0], ['SHUL3', 'ON', 30, '2026-10-27', 0, 0, 'b3', 1]], capr: [['SHUL4', 4000]], capx: 1 };"
+        "const snap = () => { const v = S.valuation(e); return { cap: v.cap, approx: v.approx, recipe: v.recipe, fora: v.thinOut, usadas: v.thinUsed, src: v.src }; };"
+        "const out = [snap()];"
+        "S.overrides.set('SHUL3', 5); out.push(snap()); S.overrides.clear();"
+        "const t = Date.UTC(2026, 11, 30, 15, 0, 0);"
+        "S.live.rows = new Map([['SHUL3', { px: 30, t: Date.UTC(2026, 9, 27, 15), d: '2026-10-27', prev: 30, volavg: 1 }], ['SHUL4', { px: 4.1, t, d: '2026-12-30', prev: 4, volavg: 1e6 }]]);"
+        "S.live.last = t; out.push(snap()); S.live.rows = new Map(); S.live.last = null;"
+        "e.cot = [e.cot[1]]; e.capr = [['SHUL3', 4000]]; out.push(snap());"
+        "console.log(JSON.stringify(out));"))
+    base, digitada, do_dia, so_rara = got
+    assert base["recipe"] == [["SHUL4", 4000]] and base["cap"] == pytest.approx(4 * 4000 / 1e3) and base["approx"] and base["fora"] == ["SHUL3"] and base["usadas"] == []
+    # cotação digitada para a classe rara é escolha de quem digita: a classe volta à conta pela cotação digitada
+    assert digitada["recipe"] == [["SHUL3", 1000], ["SHUL4", 3000]] and digitada["cap"] == pytest.approx((5 * 1000 + 4 * 3000) / 1e3) and digitada["fora"] == []
+    # a marca é do papel, não da cotação: o "último negócio" do dia continua sendo o mesmo lote isolado
+    assert do_dia["recipe"] == [["SHUL4", 4000]] and do_dia["cap"] == pytest.approx(4.1 * 4000 / 1e3) and do_dia["fora"] == ["SHUL3"] and do_dia["src"] == "live"
+    # sem outra cotação, vale a rara, marcada
+    assert so_rara["recipe"] == [["SHUL3", 4000]] and so_rara["approx"] and so_rara["usadas"] == ["SHUL3"] and so_rara["fora"] == []
 
 
 def test_cotacao_anterior_ao_grupamento_multiplica_a_quantidade_anterior():

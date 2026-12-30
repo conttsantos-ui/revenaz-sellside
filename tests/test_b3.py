@@ -319,10 +319,26 @@ def test_fechamento_da_b3_substitui_o_de_fim_de_mes(tmp_path):
     assert conf["LIQD3"][4] == pytest.approx(5.0 / 5.5 - 1) and "AXIA6" not in conf
 
 
+def test_papel_sem_negociacao_regular_vem_marcado(tmp_path):
+    dias = pregoes(D(2026, 6, 1), FIM)
+    cot = ([(d, "AXIA3", 40.0, 1000, "02") for d in dias]                           # negocia todo dia
+           + [(dias[-30], "AXIA6", 300.0, 100, "02")]                               # um lote isolado em 63 pregões
+           + [(d, "LIQD3", 5.0, 100, "02") for d in dias[-63::9]]                   # 7 de 63: rala, mas regular
+           + [(d, "PARA3", 2.0, 100, "02") for d in dias if d < D(2026, 7, 1)])     # parou há meses: fica o preço dos fundos
+    cvm = [(3, "PARA3", "ON", 2.0, D(2026, 11, 30), 4), (4, "SOCV3", "ON", 7.0, D(2026, 11, 30), 3)]
+    con, glob = _mercado(tmp_path, cot, cvm)
+    assert mercado.b3_cotacoes(con, glob) == 3
+    assert con.execute("SELECT dias63, pregoes63 FROM b3_resumo WHERE ticker = 'LIQD3'").fetchone() == (7, 63)
+    # o preço de fundos de um papel que o arquivo da B3 alcança e que não negocia também é de papel sem negociação regular
+    assert dict(con.execute("SELECT ticker, rara FROM cotacao").fetchall()) == {
+        "AXIA3": False, "AXIA6": True, "LIQD3": False, "PARA3": True, "SOCV3": True}
+
+
 def test_sem_arquivo_da_b3_vale_a_cvm(tmp_path):
     con, glob = _mercado(tmp_path, [], [(1, "AXIA3", "ON", 40.0, D(2026, 11, 30), 120)])
     assert mercado.b3_cotacoes(con, glob) == 0
     assert con.execute("SELECT ticker, preco, dt, fundos, fonte, giro FROM cotacao").fetchall() == [("AXIA3", 40.0, D(2026, 11, 30), 120, "cvm", None)]
+    assert con.execute("SELECT count(*) FROM cotacao WHERE rara").fetchone()[0] == 0     # sem a B3 não há como saber: nada é raro
     assert con.execute("SELECT count(*) FROM b3_resumo").fetchone()[0] == 0
 
 
@@ -464,7 +480,7 @@ def test_arquivo_da_b3_que_nao_confere_com_os_fundos_fica_fora(tmp_path):
 
     con, glob = cenario(tmp_path / "ruim", 100)
     assert mercado.b3_cotacoes(con, glob) == 0
-    assert con.execute("SELECT count(*), count(*) FILTER (fonte = 'cvm') FROM cotacao").fetchone() == (40, 40)
+    assert con.execute("SELECT count(*), count(*) FILTER (fonte = 'cvm'), count(*) FILTER (rara) FROM cotacao").fetchone() == (40, 40, 0)
     assert con.execute("SELECT (SELECT count(*) FROM b3_resumo) + (SELECT count(*) FROM b3_fechamento) + (SELECT count(*) FROM b3_confere)").fetchone()[0] == 0
     # o mesmo arquivo lido direito entra inteiro, e um punhado de divergências (proventos, eventos) não derruba a rodada
     con, glob = cenario(tmp_path / "bom", 1)

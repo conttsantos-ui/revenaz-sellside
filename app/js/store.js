@@ -133,13 +133,25 @@ export function closeQuote(e, ticker) {
   const q = e.cot && e.cot.find((c) => c[0] === ticker);
   if (!q) return null;
   const src = q[6] === 'b3' ? 'b3' : 'cvm';
-  return { px: q[2], dt: q[3], manual: false, fundos: q[4], src, giro: src === 'b3' ? e.b3s?.get(ticker)?.giro ?? null : null };
+  return { px: q[2], dt: q[3], manual: false, fundos: q[4], src, giro: src === 'b3' ? e.b3s?.get(ticker)?.giro ?? null : null, thin: !!q[7] };
+}
+
+/**
+ * O papel não tem negociação regular? O pipeline marca no fechamento da base (cot[7]: negócio em menos de 10% dos
+ * últimos 63 pregões, ver pipeline/mercado.py, rara) e a marca é do papel, não da cotação: vale também para a cotação
+ * do dia. Papel sem fechamento na base, numa base com o arquivo da B3, não negocia há mais de cem dias, a não ser
+ * que o negócio lido seja posterior ao último pregão da base. Cotação digitada nunca é rara: é escolha de quem digita.
+ */
+function thinPaper(e, ticker, day) {
+  const c = e.cot && e.cot.find((x) => x[0] === ticker);
+  if (c) return !!c[7];
+  return hasB3 && lastBase != null && day != null && day <= lastBase;
 }
 
 /** Cotação sem a digitada: a do dia, se ligada, ou o fechamento da base. */
 export function baseQuote(e, ticker) {
   const l = live.rows.get(ticker);
-  if (l) return { px: l.px, dt: l.d, t: l.t, prev: l.prev, volavg: l.volavg, manual: false, src: 'live' };
+  if (l) return { px: l.px, dt: l.d, t: l.t, prev: l.prev, volavg: l.volavg, manual: false, src: 'live', thin: thinPaper(e, ticker, l.d) };
   return closeQuote(e, ticker);
 }
 
@@ -192,6 +204,8 @@ function cap90(e) {
  * quantidade anterior, nunca a nova (`pre` lista os códigos nessa situação). Valor da firma = valor de mercado +
  * dívida líquida + participação de não controladores; não se aplica a bancos e seguradoras. P/L usa o lucro dos
  * controladores e fica em branco quando a companhia não o informa e tem não controladores relevantes.
+ * Papel sem negociação regular: `thinOut` lista os que ficaram fora da conta porque outra classe tem preço de mercado
+ * (a cotação dela vale para todas as ações) e `thinUsed` os que entraram por falta de outro.
  */
 export function valuation(e) {
   if (!e.tks.length) return null;
@@ -206,13 +220,19 @@ export function valuation(e) {
     // Desempate entre códigos da mesma classe: digitada, depois a do dia, depois o fechamento da B3 (pelo giro), depois o da CVM.
     const weight = q.src === 'manual' ? 3e15 : q.src === 'live' ? 1e12 + (q.volavg || 0) * q.px
       : q.src === 'b3' ? 1e6 + (q.giro || 0) : (q.fundos || 0);
-    quotes.set(tk, { kind, weight, fresh });
+    quotes.set(tk, { kind, weight, fresh, thin: !!q.thin });
     used.set(tk, q);
   }
   let r = quotes.size ? capRecipe(e.q_on, e.q_pn, e.acoes, e.tes, quotes, e.un) : null;
-  // A receita do pipeline conhece a composição das units; vale quando a montada aqui é só aproximação.
-  if (e.capr && (!r || r.approx) && e.capr.every(([tk]) => used.has(tk))) r = { recipe: e.capr, approx: !!e.capx };
+  // A receita do pipeline vale quando a montada aqui é só aproximação e ninguém digitou cotação (a digitada muda
+  // quais classes têm preço, e a receita tem de ser a daqui).
+  const typed = [...used.values()].some((q) => q.src === 'manual');
+  if (e.capr && !typed && (!r || r.approx) && e.capr.every(([tk]) => used.has(tk))) r = { recipe: e.capr, approx: !!e.capx };
   if (!r) return null;
+  const kinds = new Set(r.recipe.map(([tk]) => classOf(tk)));
+  const thinUsed = r.recipe.map(([tk]) => tk).filter((tk) => quotes.get(tk)?.thin);
+  const thinOut = r.recipe.length === 1 && !thinUsed.length
+    ? [...quotes].filter(([tk, q]) => q.thin && !kinds.has(q.kind) && !r.recipe.some(([x]) => x === tk)).map(([tk]) => tk) : [];
   let cap = 0, dt = null, t = null, manual = false, nLive = 0, nB3 = 0;
   const recipe = [], pre = [];
   for (const [tk, mult] of r.recipe) {
@@ -235,7 +255,7 @@ export function valuation(e) {
   const ev = e.tpl === 'g' && ok(e.dl) ? cap + e.dl + (e.mino || 0) : null;
   const over = (a, b) => (a != null && ok(b) && b > 0 ? a / b : null);
   return {
-    cap, ev, dt, t: src === 'live' ? t : null, manual, src, approx: r.approx, recipe, pre,
+    cap, ev, dt, t: src === 'live' ? t : null, manual, src, approx: r.approx, recipe, pre, thinOut, thinUsed,
     evrec: over(ev, e.rec), evebitda: over(ev, e.ebitda), evebit: over(ev, e.ebit),
     pl: over(cap, e.llc), pvp: over(cap, e.plc),
   };

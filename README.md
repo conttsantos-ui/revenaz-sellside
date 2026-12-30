@@ -126,6 +126,11 @@ B3).
   negociado em cada dia. Quando a B3 marca grupamento, bonificação ou desdobramento no registro do papel,
   média e faixa contam só dali em diante, com aviso. Alta de mais de 60% ou queda de mais de 37,5% de um
   pregão para o outro, sem essa marca, é movimento de mercado: continua na conta e também ganha aviso.
+- **Preço de mercado para classe de ação que quase não negocia.** Papel com negócio em menos de 10% dos
+  últimos 63 pregões fecha a preço de negócio isolado, que pode ficar meses parado enquanto a classe
+  negociada da companhia se move. Esse preço fica fora do valor de mercado quando a companhia tem outra
+  classe com negociação regular: a cotação dela vale para todas as ações, o valor sai marcado como
+  aproximado e a ficha diz qual papel ficou fora e por quê. A célula amarela aceita outro preço.
 - **Quantidade de ações depois de grupamento ou desdobramento.** A CVM não publica a data em que o evento
   chega ao pregão; a B3 marca essa data no registro do papel. O terminal cruza as duas: cotação anterior à
   marca multiplica a quantidade anterior, cotação posterior multiplica a nova. Se a quantidade informada à

@@ -214,7 +214,7 @@ export async function mount(el, ctx, route) {
   function kpis() {
     const v = e.v;
     const quoteNote = v ? (v.manual ? 'cotação digitada' : v.src === 'live' ? `último negócio ${F.dhm(v.t)}` : v.src === 'b3' ? `fechamento de ${F.date(v.dt)} (B3)`
-      : `cotação de ${F.date(v.dt)}`) + (v.approx ? ', aproximado' : '') : 'sem cotação';
+      : `cotação de ${F.date(v.dt)}`) + (v.approx ? ', aproximado' : '') : semAcoes() ? 'sem quantidade de ações' : 'sem cotação';
     const out = [kpi('Valor de mercado', v ? F.brlMil(v.cap) : F.DASH, 'calc', quoteNote)];
     if (tpl === 'g') {
       out.push(
@@ -374,11 +374,13 @@ export async function mount(el, ctx, route) {
     const saltos = rows.filter(([, st]) => st.salto && F.ok(st.saltoVar)).map(([tk, st]) => `${tk} ${st.saltoVar > 0 ? 'subiu' : 'caiu'} ${F.pct(Math.abs(st.saltoVar))} de um pregão para o outro em `
       + `${F.date(st.salto)}, sem evento societário marcado pela B3` + (day(last) - day(st.salto) < 90 ? ': a média de 90 dias junta preços de antes e de depois.' : '.'));
     const especiais = rows.filter(([, st]) => SITUACAO_B3[st.bdi]).map(([tk, st]) => `A B3 negocia ${tk} na categoria de companhia ${SITUACAO_B3[st.bdi]}.`);
+    const raros = rows.filter(([, , q]) => q.thin).map(([tk]) => `${thinTxt(tk)}: sem negociação regular, o fechamento não é preço de mercado da classe`
+      + (e.v && e.v.thinOut.includes(tk) ? ' e fica fora do valor de mercado.' : '.'));
     return block({ title: 'Negociação na B3', unit: 'R$ por ação; giro em R$ por pregão', flush: true, scrollX: true, body: table,
       foot: 'Fonte: B3, cotações históricas do mercado à vista (lote-padrão), sem ajuste por proventos. Média de 90 dias: volume financeiro dividido pela quantidade negociada nos 90 dias '
         + 'corridos até o último pregão. Giro médio: volume financeiro por pregão; dia sem negócio conta como zero.'
         + (curta.length ? ` A base tem menos de 52 semanas de pregões: a faixa conta ${curta.join(', ')}.` : '')
-        + [...eventos, ...saltos, ...especiais].map((x) => ' ' + x).join('') });
+        + [...eventos, ...saltos, ...especiais, ...raros].map((x) => ' ' + x).join('') });
   }
 
   /** O pregão do dia para os códigos da companhia (só com as cotações do dia ligadas). */
@@ -403,21 +405,48 @@ export async function mount(el, ctx, route) {
       foot: `Fonte: Google Finance, pela sua planilha${S.live.delay ? `; atraso de ${S.live.delay} minutos` : ''}. Giro médio em R$ por dia: a quantidade média que a fonte informa vezes o último preço.` });
   }
 
+  /** Há cotação, mas não quantidade de ações conferida: é isso, e não a cotação, que impede o valor de mercado. */
+  const semAcoes = () => !e.v && !(e.acoes > 0) && !((e.q_on || 0) + (e.q_pn || 0) > 0) && e.tks.some((tk) => S.quote(e, tk));
+
+  /** O que se sabe da negociação de um papel sem negociação regular (ver store.js, thinPaper). */
+  const thinTxt = (tk) => {
+    const st = e.b3s?.get(tk);
+    return st && st.pregoes63 && S.closeQuote(e, tk)?.src === 'b3'
+      ? (st.dias63 ? `${tk} teve negócio em ${st.dias63} dos últimos ${st.pregoes63} pregões` : `${tk} não teve negócio nos últimos ${st.pregoes63} pregões`)
+      : `${tk} não tem negócio na B3 há mais de cem dias`;
+  };
+  /** Por que o valor de mercado é aproximado, quando é. */
+  const approxNote = (v) => {
+    if (!v || !v.approx) return '';
+    if (v.thinUsed.length) return ` Valor aproximado: ${F.enumera(v.thinUsed.map(thinTxt))}; é papel sem negociação regular e, na falta de outra cotação, vale essa.`;
+    if (v.thinOut.length) {
+      const tk = v.recipe[0][0];
+      return ` Valor aproximado: ${F.enumera(v.thinOut.map(thinTxt))}; preço de papel sem negociação regular fica fora da conta, e `
+        + (tk.slice(4) === '11' ? `todas as ações são avaliadas pela unit ${tk}, dividida pela sua composição.` : `a cotação de ${tk} vale para todas as ações.`)
+        + ' Para avaliar a classe por outro preço, digite a cotação dela.';
+    }
+    return ' Valor aproximado: nem todas as classes de ação têm cotação própria.';
+  };
+
   /** Do valor de mercado ao valor da firma, com as cotações editáveis. */
   function bridge() {
     if (!e.tks.length) return null;
     const v = e.v;
     const cls = new Map((cad.tickers || []).map((t) => [t[0], t[1]]));
     const lines = v ? v.recipe.map(([tk, mult]) => ({ tk, mult })) : e.tks.slice(0, 3).map((tk) => ({ tk, mult: null }));
-    const cell = (tk) => {
+    // Papel sem negociação regular, fora da conta: a linha fica para quem quiser avaliar a classe por um preço digitado.
+    if (v) for (const tk of v.thinOut) lines.push({ tk, mult: null, out: true });
+    // `out`: papel fora da conta. A célula fica vazia, com o preço do negócio isolado só como referência, e aceita até esse mesmo preço.
+    const cell = (tk, out) => {
       const q = S.quote(e, tk), base = S.baseQuote(e, tk)?.px;
-      const inp = h('input', { class: 'cellin', inputmode: 'decimal', value: q ? F.num(q.px, 2) : '', placeholder: base != null ? F.num(base, 2) : 'digite',
-        title: q?.src === 'live' ? `Último negócio de ${F.dhm(q.t)}` : q?.src === 'b3' ? `Fechamento de ${F.date(q.dt)} na B3`
+      const inp = h('input', { class: 'cellin', inputmode: 'decimal', value: q && !out ? F.num(q.px, 2) : '', placeholder: base != null ? F.num(base, 2) : 'digite',
+        title: out ? `Fora da conta. Último negócio a R$ ${base != null ? F.num(base, 2) : '–'}: digite um preço para avaliar a classe por ele`
+          : q?.src === 'live' ? `Último negócio de ${F.dhm(q.t)}` : q?.src === 'b3' ? `Fechamento de ${F.date(q.dt)} na B3`
           : q?.src === 'cvm' ? `Fechamento de ${F.date(q.dt)}, pelo preço que os fundos informaram à CVM` : q ? 'Cotação digitada por você' : 'Sem cotação: digite',
         'aria-label': `Cotação de ${tk}, em reais por ação` });
       inp.addEventListener('change', () => {
         const x = F.parse(inp.value);
-        if (x == null || x <= 0 || (base != null && Math.abs(x - base) < 0.005)) precos.remove(tk);
+        if (x == null || x <= 0 || (!out && base != null && Math.abs(x - base) < 0.005)) precos.remove(tk);
         else precos.put(tk, { px: x, em: new Date().toISOString().slice(0, 10) });
       });
       inp.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') inp.blur(); });
@@ -427,12 +456,13 @@ export async function mount(el, ctx, route) {
       h('th', { class: 'lbl', scope: 'row', colspan: o.span ? null : 3 }, label), o.span || null,
       h('td', { class: 'num ' + (F.ok(value) && value < 0 ? 'neg' : o.rep ? 'rep' : 'calc') }, kind === 'mult' ? F.mult(value) : F.money(value)));
     const pre = new Set(v ? v.pre : []);
-    const rows = lines.map(({ tk, mult }) => h('tr', null,
+    const rows = lines.map(({ tk, mult, out }) => h('tr', null,
       h('th', { class: 'lbl', scope: 'row' }, h('span', { class: 'tk' }, tk), ' ', h('span', { class: 'muted' }, cls.get(tk) || ''),
+        out ? h('span', { class: 'chip warn', style: { marginLeft: '6px' }, title: `${thinTxt(tk)}: sem negociação regular, o preço não entra no valor de mercado. Digite uma cotação para avaliar a classe por ela.` }, 'fora da conta') : null,
         pre.has(tk) ? h('span', { class: 'chip warn', style: { marginLeft: '6px' }, title: 'Cotação anterior ao grupamento ou desdobramento: multiplica a quantidade de ações de antes do evento' }, 'base anterior') : null,
         S.dayChange(tk) != null && !S.overrides.has(tk) ? h('span', { class: 'daychg ' + (S.dayChange(tk) < 0 ? 'neg' : 'calc'), title: 'Variação do dia, contra o fechamento anterior' }, F.delta(S.dayChange(tk))) : null),
       h('td', { class: 'num calc', title: pre.has(tk) ? 'Ações de antes do grupamento ou desdobramento, na mesma base da cotação, sem as mantidas em tesouraria' : 'Ações consideradas, sem as mantidas em tesouraria' }, mult != null ? F.int(Math.round(mult)) : F.DASH),
-      h('td', { style: { padding: 0 } }, cell(tk)),
+      h('td', { style: { padding: 0 } }, cell(tk, out)),
       h('td', { class: 'num calc' }, mult != null && S.quote(e, tk) ? F.money((S.quote(e, tk).px * mult) / 1e3) : F.DASH)));
     rows.push(tr('Valor de mercado', v ? v.cap : null, 'money', { cls: 'sub' }));
     if (tpl === 'g') {
@@ -448,18 +478,19 @@ export async function mount(el, ctx, route) {
       h('thead', null, h('tr', null, h('th', { scope: 'col' }, 'Classe'), h('th', { class: 'num', scope: 'col' }, 'Ações'), h('th', { class: 'num', scope: 'col' }, 'Cotação (R$)'), h('th', { class: 'num', scope: 'col' }, 'Valor'))),
       h('tbody', null, rows));
     const semBase = S.hasB3 ? 'sem negócio na B3 nos últimos cem dias e sem preço nas carteiras de fundos (CVM)' : 'sem fechamento na CVM';
-    const dtq = !v ? (L.state.phase === 'on' ? `Sem negócio recente na planilha de cotações e ${semBase}. Digite a cotação para calcular. `
+    const dtq = semAcoes() ? 'Há cotação, mas não quantidade de ações conferida: sem ela não há valor de mercado, e outra cotação não muda isso. '
+      : !v ? (L.state.phase === 'on' ? `Sem negócio recente na planilha de cotações e ${semBase}. Digite a cotação para calcular. `
       : S.hasB3 ? 'Sem negócio na B3 nos últimos cem dias e sem preço nas carteiras de fundos (CVM). Ligue as cotações do dia ou digite a cotação para calcular. '
         : 'A CVM não tem cotação recente desta ação: poucos fundos a carregam. Ligue as cotações do dia ou digite a cotação para calcular. ')
       : L.sourceNote(v);
     return block({
       title: 'Do valor de mercado ao valor da firma', unit: F.unitLabel(), flush: true, scrollX: true, body: table,
-      foot: dtq + 'Células amarelas aceitam outra cotação e recalculam tudo. '
+      foot: dtq + (semAcoes() ? '' : 'Células amarelas aceitam outra cotação e recalculam tudo. ')
         + (audOf('acoes') ? audOf('acoes')[2] : 'Ações conforme o formulário de referência' + (cad.dt_acoes ? ` de ${F.date(cad.dt_acoes)}` : '') + '.')
         + ' Balanço de ' + F.mon(e.dt) + '.'
         + (pre.size ? ' A cotação marcada como base anterior é de antes do grupamento ou desdobramento e multiplica a quantidade de ações de antes do evento.' : '')
         + (semLlc ? ' Preço / lucro em branco: a companhia não informa o lucro dos controladores e tem não controladores relevantes.' : '')
-        + (v && v.approx ? ' Valor aproximado: nem todas as classes de ação têm cotação própria.' : ''),
+        + approxNote(v),
     });
   }
 

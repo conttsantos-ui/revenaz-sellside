@@ -92,3 +92,36 @@ def test_frases_do_lucro_por_acao():
     assert f("fator", 0.9, 0.001, 1_017_114, None, 10_171_150)[0] == "atencao"
     assert f("fontes", 0.3, 0.001, None, None, 1e6)[0] == "nota" and f("nao_confere", 0.3, 0.001, None, None, 1e6)[0] == "atencao"
     assert f("depois", 0.3, 0.001, None, None, 1e6)[0] == "nota" and f("sem_controlador", 0, 0, None, None, 1e6)[0] == "nota"
+
+
+def test_frases_do_valor_de_mercado_aproximado():
+    fim = D(2026, 12, 29)
+    q = lambda dt, rara=False, px=10.0, presenca=(63, 63), fonte="b3": {"dt": dt, "fonte": fonte, "rara": rara, "px": px, "presenca": presenca}
+    # lote isolado de uma classe, com outra classe negociada: fica fora, e a frase diz o que se sabe dele
+    schulz = {"SHUL4": q(fim, px=3.85), "SHUL3": q(D(2026, 10, 27), True, 30.0, (1, 63))}
+    assert auditoria.cap_note(["SHUL4"], schulz, fim) == (
+        " SHUL3 teve negócio em 1 dos últimos 63 pregões (o último em 27/10/2026, a R$ 30,00): preço de papel sem negociação regular fica "
+        "fora do valor de mercado. O valor de mercado aplica a cotação de SHUL4 a todas as ações e é uma aproximação.")
+    # a classe negociada também está sem preço recente
+    casan = {"CASN3": q(D(2026, 11, 23), presenca=(7, 63)), "CASN4": q(D(2026, 11, 9), True, 5.01, (2, 63))}
+    assert auditoria.cap_note(["CASN3"], casan, fim).endswith(
+        "O valor de mercado aplica a cotação de CASN3, que não tem preço desde 23/11/2026, a todas as ações e é uma aproximação.")
+    # só há cotação de papel sem negociação regular: é usada, e a frase avisa
+    so = {"FIGE3": q(D(2026, 10, 14), True, 32.94, (1, 63))}
+    assert auditoria.cap_note(["FIGE3"], so, fim) == (
+        " FIGE3 teve negócio em 1 dos últimos 63 pregões (o último em 14/10/2026, a R$ 32,94): é papel sem negociação regular e, na falta "
+        "de outra cotação, o valor de mercado usa essa e é uma aproximação.")
+    parado = {"OIBR3": q(D(2026, 9, 30), True, 0.10, None, "cvm")}
+    assert auditoria.cap_note(["OIBR3"], parado, fim).startswith(" OIBR3 não tem negócio na B3 há mais de cem dias (o preço de 30/09/2026 é o que os fundos")
+    sem_negocio = {"ABCD3": q(D(2026, 9, 25), True, 2.0, (0, 63))}
+    assert auditoria.cap_note(["ABCD3"], sem_negocio, fim).startswith(" ABCD3 não teve negócio nos últimos 63 pregões (o último em 25/09/2026, a R$ 2,00)")
+    # a classe rara que tem outro código negociado não entra na frase; unit negociada com classes raras
+    alfa = {"RPAD3": q(fim), "RPAD5": q(D(2026, 12, 10)), "RPAD6": q(D(2026, 11, 26), True, 7.5, (5, 63))}
+    assert auditoria.cap_note(["RPAD3", "RPAD5"], alfa, fim) == " RPAD5 não tem preço desde 10/12/2026: o valor de mercado usa essa cotação antiga e é uma aproximação."
+    unit = {"ABCD11": q(fim), "ABCD3": q(fim, True, 4.0, (2, 63)), "ABCD4": q(fim)}
+    assert auditoria.cap_note(["ABCD11"], unit, fim).endswith(
+        "fica fora do valor de mercado. O valor de mercado avalia todas as ações pela unit (ABCD11), dividida pela sua composição, e é uma aproximação.")
+    # sem papel raro, as frases de antes
+    assert auditoria.cap_note(["ABCD11"], {"ABCD11": q(fim), "ABCD4": q(fim)}, fim).startswith(" Falta preço recente de uma das classes de ação: o valor de mercado avalia todas pela unit")
+    assert auditoria.cap_note(["ABCD4"], {"ABCD4": q(fim)}, fim).startswith(" Falta preço recente de uma das classes de ação: o valor de mercado aplica a cotação de ABCD4")
+

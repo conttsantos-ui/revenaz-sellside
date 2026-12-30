@@ -138,6 +138,10 @@ export function norm(s) {
 }
 
 export function plural(n, um, varios) { return `${int(n)} ${n === 1 ? um : varios}`; }
+/** Enumeração em português: "a", "a e b", "a, b e c". */
+export function enumera(parts) {
+  return parts.length <= 1 ? (parts[0] ?? '') : `${parts.slice(0, -1).join(', ')} e ${parts[parts.length - 1]}`;
+}
 
 /** "PETRÓLEO BRASILEIRO S.A." → "Petróleo Brasileiro S.A." (bases públicas vêm em maiúsculas). */
 const MINUSCULAS = new Set(['de', 'da', 'do', 'das', 'dos', 'e', 'em', 'para', 'com', 'a', 'o', 'por', 'no', 'na']);

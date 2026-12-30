@@ -190,6 +190,52 @@ def b3_verdict(tk: str, dt: date, fundos: int, ultimo: date | None, confere: tup
     return nivel, texto
 
 
+def cap_note(used: list[str], quotes: dict[str, dict], ultimo: date | None) -> str:
+    """
+    Por que o valor de mercado é uma aproximação: a frase que segue a conferência da cotação.
+
+    ``used`` são os códigos da receita (``mercado.cap_recipe``) e ``quotes`` é ``{código: {dt, fonte, rara, px,
+    presenca}}`` com todas as cotações da companhia; ``presenca`` = (pregões com negócio, pregões contados) do
+    arquivo da B3. Três motivos, nesta ordem: papel sem negociação regular (usado por falta de outro, ou deixado
+    fora porque outra classe tem preço de mercado), cotação antiga e classe sem cotação própria.
+    """
+    from . import mercado
+
+    def pouco(t: str) -> str:
+        q = quotes[t]
+        if q["fonte"] != "b3" or not q.get("presenca"):
+            return f"{t} não tem negócio na B3 há mais de cem dias (o preço de {_dia(q['dt'])} é o que os fundos informaram à CVM)"
+        dias, pregoes = q["presenca"]
+        ultimo_negocio = f"o último em {_dia(q['dt'])}, a R$ {_num(q['px'], 2)}"
+        if not dias:
+            return f"{t} não teve negócio nos últimos {pregoes} pregões ({ultimo_negocio})"
+        return f"{t} teve negócio em {dias} dos últimos {pregoes} pregões ({ultimo_negocio})"
+
+    kinds = {mercado.classe(t) for t in used}
+    raras = [t for t in used if quotes[t]["rara"]]
+    if raras:
+        return (" " + _list([pouco(t) for t in raras]) + ": é papel sem negociação regular e, na falta de outra cotação, "
+                "o valor de mercado usa essa e é uma aproximação.")
+    fora = [t for t, q in quotes.items() if q["rara"] and t not in used and mercado.classe(t) in ("ON", "PN", "UNT")
+            and mercado.classe(t) not in kinds] if len(used) == 1 else []
+    antes = " " + _list([pouco(t) for t in fora]) + ": preço de papel sem negociação regular fica fora do valor de mercado." if fora else ""
+    old = [t for t in used if not mercado.recente(quotes[t]["dt"], ultimo)]
+    if fora and any(mercado.classe(t) == "UNT" for t in used):
+        return antes + (f" O valor de mercado avalia todas as ações pela unit ({used[0]}), dividida pela sua composição, "
+                        "e é uma aproximação.")
+    if fora:
+        desde = f", que não tem preço desde {_dia(quotes[used[0]]['dt'])}," if old else ""
+        return antes + f" O valor de mercado aplica a cotação de {used[0]}{desde} a todas as ações e é uma aproximação."
+    if old:
+        return (" " + _list([f"{t} não tem preço desde {_dia(quotes[t]['dt'])}" for t in old])
+                + ": o valor de mercado usa essa cotação antiga e é uma aproximação.")
+    if any(mercado.classe(t) == "UNT" for t in used):
+        return (f" Falta preço recente de uma das classes de ação: o valor de mercado avalia todas pela unit ({used[0]}), "
+                "dividida pela sua composição, e é uma aproximação.")
+    return (f" Falta preço recente de uma das classes de ação: o valor de mercado aplica a cotação de {used[0]} a todas "
+            "as ações e é uma aproximação.")
+
+
 def _period_note(items: list | None) -> str:
     """Frase sobre exercícios cujo início veio declarado errado no DFP: [(fim do exercício, início declarado), ...]."""
     if not items:
@@ -450,6 +496,7 @@ def build(con: duckdb.DuckDBPyConnection) -> None:
     quotes: dict[int, list] = defaultdict(list)
     last_px = last_b3 = None
     b3_extra: dict[str, tuple] = {}
+    presenca: dict[str, tuple] = {}
     confere: dict[str, tuple] = {}
     parado: dict[str, tuple] = {}
     primeiro_b3 = None
@@ -458,11 +505,13 @@ def build(con: duckdb.DuckDBPyConnection) -> None:
         sourced = "fonte" in _columns(con, "cotacao")
         # A primeira cotação de cada companhia é a da classe mais negociada; no empate, a mais recente e depois o código
         # (sem isso a ordem muda de uma rodada para outra e a frase troca de companhia).
-        for cd, tk, dt, nf, fonte, giro in con.execute(
-                "SELECT cd_cvm, ticker, dt, fundos, fonte, giro FROM cotacao "
+        rara = "rara" if "rara" in _columns(con, "cotacao") else "false"
+        for cd, tk, dt, nf, fonte, giro, thin, px in con.execute(
+                f"SELECT cd_cvm, ticker, dt, fundos, fonte, giro, {rara}, preco FROM cotacao "
                 "ORDER BY cd_cvm, fonte = 'b3' DESC, giro DESC NULLS LAST, fundos DESC, dt DESC, ticker"
-                if sourced else "SELECT cd_cvm, ticker, dt, fundos, 'cvm', NULL FROM cotacao ORDER BY cd_cvm, fundos DESC, dt DESC, ticker").fetchall():
-            quotes[cd].append((tk, dt, nf, fonte, giro))
+                if sourced else "SELECT cd_cvm, ticker, dt, fundos, 'cvm', NULL, false, preco FROM cotacao "
+                                "ORDER BY cd_cvm, fundos DESC, dt DESC, ticker").fetchall():
+            quotes[cd].append((tk, dt, nf, fonte, giro, bool(thin), px))
             last_px = dt if last_px is None or dt > last_px else last_px
             if fonte == "b3":
                 last_b3 = dt if last_b3 is None or dt > last_b3 else last_b3
@@ -471,6 +520,7 @@ def build(con: duckdb.DuckDBPyConnection) -> None:
             b3_extra = {r[0]: r[1:] for r in con.execute(
                 "SELECT ticker, quebra, bdi, evento, salto, salto_var FROM b3_resumo" if "salto" in cols else
                 "SELECT ticker, quebra, bdi, NULL, NULL, NULL FROM b3_resumo").fetchall()}
+            presenca = {tk: (d, n) for tk, d, n in con.execute("SELECT ticker, dias63, pregoes63 FROM b3_resumo").fetchall()}
         if sourced and "b3_parado" in tables:
             parado = {tk: (d, px) for tk, d, px in con.execute("SELECT ticker, dt, preco FROM b3_parado").fetchall()}
             primeiro_b3 = con.execute("SELECT min(dt) FROM b3_fechamento").fetchone()[0] if "b3_fechamento" in tables else None
@@ -491,20 +541,12 @@ def build(con: duckdb.DuckDBPyConnection) -> None:
         if cd not in classes or not last_px:
             return ""
         on, pn, total, tes = classes[cd]
-        recipe = mercado.cap_recipe(on, pn, total, tes, {t: (mercado.classe(t), mercado.peso(f, nf, g), mercado.recente(d, last_px))
-                                                         for t, d, nf, f, g in q}, units.get(cd))
+        recipe = mercado.cap_recipe(on, pn, total, tes, {t: (mercado.classe(t), mercado.peso(f, nf, g), mercado.recente(d, last_px), thin)
+                                                         for t, d, nf, f, g, thin, _ in q}, units.get(cd))
         if not recipe or not recipe[1]:
             return ""
-        dates = {t: d for t, d, *_ in q}
-        used = [t for t, _ in recipe[0]]
-        old = [f"{t} não tem preço desde {_dia(dates[t])}" for t in used if not mercado.recente(dates[t], last_px)]
-        if old:
-            return " " + _list(old) + ": o valor de mercado usa essa cotação antiga e é uma aproximação."
-        if any(mercado.classe(t) == "UNT" for t in used):
-            return (f" Falta preço recente de uma das classes de ação: o valor de mercado avalia todas pela unit ({used[0]}), "
-                    "dividida pela sua composição, e é uma aproximação.")
-        return (f" Falta preço recente de uma das classes de ação: o valor de mercado aplica a cotação de {used[0]} a todas "
-                "as ações e é uma aproximação.")
+        return cap_note([t for t, _ in recipe[0]], {t: {"dt": d, "fonte": f, "rara": thin, "px": px, "presenca": presenca.get(t)}
+                                                    for t, d, _, f, _, thin, px in q}, last_px)
 
     for cd in listed:
         q = quotes.get(cd)
@@ -513,7 +555,7 @@ def build(con: duckdb.DuckDBPyConnection) -> None:
                                                  if last_b3 else "Sem cotação recente nas carteiras de fundos (CVM)")
                          + ": o valor de mercado só aparece com as cotações do dia ligadas ou com cotação digitada."))
             continue
-        tk, dt, nf, fonte, _ = q[0]
+        tk, dt, nf, fonte, *_ = q[0]
         if any(t in old_basis for t, *_ in q):
             rows.append((cd, "cotacao", "nota", f"A cotação de {_dia(dt)} é anterior ao grupamento ou desdobramento: o valor de "
                                                 "mercado usa a quantidade de ações de antes do evento, na mesma base da cotação."))
