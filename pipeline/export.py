@@ -713,7 +713,7 @@ FONTES = [
             "administradores, participações), fatos relevantes e comunicados, fundos de participações, ofertas "
             "públicas e as carteiras mensais dos fundos, de onde saem as cotações de fim de mês e os fundos detentores."},
     {"id": "b3", "nome": "B3 — cotações históricas",
-     "url": "https://www.b3.com.br/pt_br/market-data-e-indices/servicos-de-dados/market-data/historico/mercado-a-vista/series-historicas/",
+     "url": "https://www.b3.com.br/pt_br/market-data-e-indices/servicos-de-dados/market-data/historico/mercado-a-vista/cotacoes-historicas/",
      "uso": "Fechamento oficial de cada pregão do mercado à vista, com volume, máxima e mínima: é a cotação em uso no "
             "valor de mercado e a base da média de 90 dias, do giro médio e da faixa de 52 semanas."},
     {"id": "cade", "nome": "CADE — atos de concentração",
